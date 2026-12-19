@@ -81,6 +81,11 @@
       .dot.off { background: var(--accent); }
       .score { margin-left: auto; font-size: .95rem; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
       .score b { color: var(--ink); font-size: 1.05rem; }
+      .app-version {
+        align-self: flex-start; padding-top: 2px; white-space: nowrap;
+        font-size: .78rem; color: var(--muted); opacity: .8;
+        font-variant-numeric: tabular-nums; letter-spacing: .02em;
+      }
 
       /* ---------- username ---------- */
       .username-bar {
@@ -457,6 +462,7 @@
           <span><span class="stone-ico white" id="scoreOppStone"></span><span id="scoreOppName">对方</span> <b id="scoreOpp">0</b></span>
           <span>和 <b id="scoreDraw">0</b></span>
         </div>
+        <span class="app-version" id="appVersion" aria-label="版本号"></span>
       </div>
 
       <div class="username-bar">
@@ -879,11 +885,23 @@
 
       /* ================= 状态 ================= */
       var PEER_PREFIX = "muse-gomoku-";
-      // 页面协议版本：随 hello/state/落子/认输/ping 等消息发给对方。
-      // v2 起每条对局消息都带发送者名字（接收端判定胜负前先刷新对方名字，
-      // 不再只依赖开局时同步的那一次），且结束动画效果与名字判定一致；
-      // 对方版本低于此值（多半是浏览器缓存了旧页面）时胜方会收到刷新提示。
-      var PAGE_VERSION = 2;
+      // 应用版本号（单一数据源）：右上角显示、邀请文案、在线消息的 v 字段都用它，
+      // 方便跟朋友核对双方是不是同一版。随 hello/state/落子/认输/ping 等消息发给对方；
+      // 每条对局消息都带发送者名字（接收端判定胜负前先刷新对方名字，不再只依赖
+      // 开局时同步的那一次）。对方版本较旧（多半是浏览器缓存了旧页面）时胜方会收到刷新提示。
+      var APP_VERSION = "1.07";
+      // 对方版本是否比本页旧：旧版消息的 v 是数字（如 2）或缺失，一律视为较旧；
+      // 字符串版本号按数值逐段比较（1.10 > 1.09，不能按字符串比），
+      // 故 1.07 > 1.0.0（未推送的中间版），未来 1.08/1.10 不算旧、不误报。
+      function isVersionOlder(v) {
+        if (typeof v !== "string" || !v) return true;
+        var a = v.split("."), b = APP_VERSION.split(".");
+        for (var i = 0; i < Math.max(a.length, b.length); i++) {
+          var x = parseInt(a[i], 10) || 0, y = parseInt(b[i], 10) || 0;
+          if (x !== y) return x < y;
+        }
+        return false;
+      }
       var CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
       var state = {
         mode: "online",           // online | local | ai
@@ -895,7 +913,7 @@
         winLine: null,
         myName: "",               // 我的用户名（本机 localStorage，见用户名一节）
         peerName: "",             // 在线对方用户名，旧版本对方未发时为空
-        peerVersion: 0,           // 对方页面协议版本，旧版本不发此字段为 0（见 PAGE_VERSION）
+        peerVersion: 0,           // 对方版本号（消息 v 字段），旧版本不发此字段为 0（见 APP_VERSION）
         scores: { me: 0, opponent: 0, draw: 0 }, // 战绩按人记（我/对方），换边不串
         myColor: 1,               // 用户名玩家（我）执的颜色，三种模式通用
         forbidden: true,          // 本局禁手规则开/关（默认开；在线以房主同步的为准）
@@ -1030,8 +1048,8 @@
       function syncNameToPeer(immediate) {
         if (state.mode !== "online" || !state.connected) return;
         clearTimeout(nameSyncTimer);
-        if (immediate) { send({ type: "name", name: state.myName, v: PAGE_VERSION }); return; }
-        nameSyncTimer = setTimeout(function () { send({ type: "name", name: state.myName, v: PAGE_VERSION }); }, 300);
+        if (immediate) { send({ type: "name", name: state.myName, v: APP_VERSION }); return; }
+        nameSyncTimer = setTimeout(function () { send({ type: "name", name: state.myName, v: APP_VERSION }); }, 300);
       }
       function onUsernameEdited(normalizeDisplay) {
         var input = $("usernameInput");
@@ -1317,7 +1335,7 @@
           // 对方页面版本较旧（多半缓存了旧页面）时可能看不到同样的结束动画：
           // 只提示胜方请对方刷新，不提具体效果，动画结束后再弹 toast 不遮挡动画
           if (tunEgg && state.mode === "online" && state.winner === state.myColor &&
-              state.peerVersion < PAGE_VERSION) {
+              isVersionOlder(state.peerVersion)) {
             chatAdd("对方页面版本较旧，可能看不到完整的结束动画，请对方刷新页面后再来一局。", "sys");
             setTimeout(function () {
               toast("对方页面版本较旧，可能看不到完整动画，请对方刷新页面");
@@ -1649,7 +1667,7 @@
         if (state.mode === "online") {
           // 落子带名字+版本：对方在判定胜负/播结束动画前先刷新我的名字，
           // 即使开局或改名时的名字同步过期/丢失，胜负判定也用最新名字
-          send({ type: "move", x: x, y: y, color: color, seq: state.moves.length, name: state.myName, v: PAGE_VERSION });
+          send({ type: "move", x: x, y: y, color: color, seq: state.moves.length, name: state.myName, v: APP_VERSION });
         }
         applyMove(x, y, color);
         if (state.mode === "ai" && !state.winner) scheduleAiMove();
@@ -2094,7 +2112,7 @@
           // guestColor 与之互补，兼容上一版只认 guestColor 的客人
           hostColor: hostColor, guestColor: 3 - hostColor,
           forbidden: state.forbidden, // 房主规则同步给客人；旧版客人忽略此字段
-          name: state.myName, blackName: playerName(1), whiteName: playerName(2), v: PAGE_VERSION
+          name: state.myName, blackName: playerName(1), whiteName: playerName(2), v: APP_VERSION
         });
       }
       // 记录对方名字（清洗后）；旧版本对方不发名字时保持原样，显示回退「对方」
@@ -2105,11 +2123,11 @@
       }
       // 记录对方名字+页面版本：落子/认输/ping 等消息都带这两项，
       // 判定胜负与结束动画前先调用，保证用的是对方最新名字；
-      // 旧版本不发 v 时 peerVersion 保持 0，据此提示对方刷新
+      // 旧版本不发 v（或 v 是旧数字格式）时视为较旧，据此提示对方刷新
       function notePeerMeta(msg) {
         if (!msg) return;
         notePeerName(msg.name);
-        if (Number.isFinite(msg.v)) state.peerVersion = msg.v;
+        if (typeof msg.v === "string" || Number.isFinite(msg.v)) state.peerVersion = msg.v;
       }
       function showRoom(code) {
         state.roomCode = code;
@@ -2145,7 +2163,7 @@
         clearInterval(pingTimer);
         pingTimer = setInterval(function () {
           // 心跳也带名字+版本：改名同步万一丢失，5 秒内自动补齐对方那边的名字
-          send({ type: "ping", name: state.myName, v: PAGE_VERSION });
+          send({ type: "ping", name: state.myName, v: APP_VERSION });
           if (state.connected && Date.now() - lastPongAt > 18000) {
             setStatus(opponentName() + " 可能已断开", "off");
           }
@@ -2231,7 +2249,7 @@
             state.resignedBy = state.winner && state.winner !== 3 && !state.winLine ? 3 - state.winner : 0;
             // 房主名字：优先 name 字段，其次按房主颜色取 blackName/whiteName；旧版本都没有则回退「对方」
             if (!notePeerName(msg.name)) notePeerName((3 - state.myColor) === 1 ? msg.blackName : msg.whiteName);
-            if (Number.isFinite(msg.v)) state.peerVersion = msg.v;
+            if (typeof msg.v === "string" || Number.isFinite(msg.v)) state.peerVersion = msg.v;
             if (state.winner) {
               saveSyncedFinishedGame();
             } else if (lastSavedRecordId) {
@@ -2246,7 +2264,7 @@
             showRoom(state.roomCode);
             onConnected();
             // 回执本局定色，房主据此核对双方颜色互补（旧版客人无此回执，靠落子颜色校验兜底）
-            if (!state.isHost) send({ type: "hello-ack", hostColor: currentHostColor(), myColor: state.myColor, name: state.myName, v: PAGE_VERSION });
+            if (!state.isHost) send({ type: "hello-ack", hostColor: currentHostColor(), myColor: state.myColor, name: state.myName, v: APP_VERSION });
             break;
           case "move": {
             notePeerMeta(msg); // 先刷新对方最新名字+版本，再判定这步与胜负动画
@@ -2415,7 +2433,7 @@
             break;
           case "ping":
             notePeerMeta(msg); // 心跳补齐对方名字+版本（改名同步丢失时 5 秒内自愈）
-            send({ type: "pong", name: state.myName, v: PAGE_VERSION });
+            send({ type: "pong", name: state.myName, v: APP_VERSION });
             break;
           case "pong":
             notePeerMeta(msg);
@@ -2501,7 +2519,7 @@
           var c = peer.connect(PEER_PREFIX + code, { reliable: true });
           bindConn(c);
           // hello 带客人开关选择仅供参考；房主以 state 回同步本局规则，客人以房主为准
-          c.on("open", function () { send({ type: "hello", name: state.myName, forbiddenPref: state.forbiddenPref, v: PAGE_VERSION }); });
+          c.on("open", function () { send({ type: "hello", name: state.myName, forbiddenPref: state.forbiddenPref, v: APP_VERSION }); });
           joinTimer = setTimeout(function () {
             if (!state.connected) {
               onDisconnected("没连上这个房间");
@@ -2675,7 +2693,7 @@
         copyText("我是 " + state.myName + "，来下五子棋！打开这个五子棋页面，点「在线双人」，输入房间号 " + state.roomCode +
           " 就能加入对弈。我执" + colorName(state.myColor) + (state.myColor === 1 ? "（先行）" : "（后行）") +
           "，你执" + colorName(3 - state.myColor) + (state.myColor === 1 ? "（后行）" : "（先行）") +
-          "，禁手规则：" + forbiddenLabel(state.forbidden) + "。", "邀请文字已复制，发给朋友吧");
+          "，禁手规则：" + forbiddenLabel(state.forbidden) + "。（v" + APP_VERSION + "）", "邀请文字已复制，发给朋友吧");
       });
       $("chatSend").addEventListener("click", sendChat);
       $("chatInput").addEventListener("keydown", function (e) { if (e.key === "Enter") sendChat(); });
@@ -2774,7 +2792,7 @@
         resignArmed = false;
         clearTimeout(resignTimer);
         if (state.mode === "online") {
-          send({ type: "resign", name: state.myName, v: PAGE_VERSION });
+          send({ type: "resign", name: state.myName, v: APP_VERSION });
           resign(state.myColor);
           chatAdd("你认输了。", "sys");
         } else if (state.mode === "ai") {
@@ -2857,6 +2875,7 @@
       window.addEventListener("beforeunload", function () { teardownPeer(true); });
 
       /* ================= 启动 ================= */
+      $("appVersion").textContent = "v" + APP_VERSION; // 右上角版本号，与消息/邀请文案同源
       initForbiddenPref(); // 禁手开关：记住上次选择，首次默认开
       initUsername(); // 预填本机保存的用户名，没填过则生成默认名
       loadHistory(); // 读历史棋谱并清除超过 90 天的记录
