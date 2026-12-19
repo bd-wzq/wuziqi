@@ -109,6 +109,24 @@
       }
       .modes button.active { background: var(--panel); color: var(--ink); box-shadow: 0 2px 8px rgba(0,0,0,.12); }
 
+      /* ---------- 禁手规则开关 ---------- */
+      .rules-bar {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px;
+        margin-bottom: 16px;
+      }
+      .rules-bar .rules-label { font-weight: 700; }
+      .rules-toggle {
+        display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
+        background: var(--chip); border: 1px solid var(--line); border-radius: 12px; padding: 4px;
+      }
+      .rules-toggle button {
+        border: 0; border-radius: 9px; background: transparent; color: var(--muted);
+        font-weight: 600; padding: 6px 18px; min-height: 2.5rem;
+      }
+      .rules-toggle button.active { background: var(--panel); color: var(--ink); box-shadow: 0 2px 8px rgba(0,0,0,.12); }
+      .rules-status { font-weight: 600; }
+      .rules-hint { flex: 1 1 260px; color: var(--muted); font-size: .85rem; line-height: 1.5; }
+
       /* ---------- layout ---------- */
       .layout { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 20px; align-items: start; }
       @media (max-width: 860px) { .layout { grid-template-columns: minmax(0, 1fr); } }
@@ -429,6 +447,16 @@
         <button id="modeAi" type="button">人机对战</button>
       </div>
 
+      <div class="rules-bar">
+        <span class="rules-label" id="forbiddenLabel">禁手规则</span>
+        <div class="rules-toggle" role="group" aria-labelledby="forbiddenLabel">
+          <button id="forbiddenOnBtn" class="active" type="button" aria-pressed="true">开</button>
+          <button id="forbiddenOffBtn" type="button" aria-pressed="false">关</button>
+        </div>
+        <span class="rules-status" id="forbiddenStatus">本局：开</span>
+        <span class="rules-hint">只禁黑棋：三三、四四、长连不能落子，点到会拦截提示、不判负；白棋不限，长连照常胜。黑方回合时禁手点以红叉标出。</span>
+      </div>
+
       <div class="layout">
         <section>
           <div class="turn-banner" id="turnBanner"></div>
@@ -437,7 +465,7 @@
           </div>
           <div class="board-meta">
             <span id="moveInfo">尚未落子</span>
-            <span>黑先 · 连成五子获胜</span>
+            <span id="ruleMeta">黑先 · 黑棋恰好五连胜（禁手开）</span>
           </div>
           <section class="panel review-panel hidden" id="reviewPanel" aria-label="复盘">
             <div class="review-head">
@@ -579,31 +607,161 @@
         for (var y = 0; y < SIZE; y++) { var row = []; for (var x = 0; x < SIZE; x++) row.push(0); b.push(row); }
         return b;
       }
-      // 在 (x,y) 落 color 后检查是否连五，返回获胜的五子坐标数组或 null
-      function checkWin(board, x, y, color) {
+      // 在 (x,y) 落 color 后检查是否获胜，返回获胜的五子坐标数组或 null。
+      // 禁手开时黑棋必须恰好五连（长连不胜）；白棋长连照常胜；禁手关时双方长连都胜。
+      // runLine 定义在下方禁手判定一节（函数声明提升，可直接调用）。
+      function checkWin(board, x, y, color, forbiddenOn) {
         for (var d = 0; d < DIRS.length; d++) {
-          var dx = DIRS[d][0], dy = DIRS[d][1];
-          var line = [[x, y]];
-          var i, nx, ny;
-          for (i = 1; i < 5; i++) {
-            nx = x + dx * i; ny = y + dy * i;
-            if (nx < 0 || ny < 0 || nx >= SIZE || ny >= SIZE || board[ny][nx] !== color) break;
-            line.push([nx, ny]);
-          }
-          for (i = 1; i < 5; i++) {
-            nx = x - dx * i; ny = y - dy * i;
-            if (nx < 0 || ny < 0 || nx >= SIZE || ny >= SIZE || board[ny][nx] !== color) break;
-            line.unshift([nx, ny]);
-          }
-          if (line.length >= 5) {
+          var line = runLine(board, x, y, DIRS[d][0], DIRS[d][1], color);
+          var wins = (forbiddenOn && color === 1) ? line.length === 5 : line.length >= 5;
+          if (wins) {
             // 取包含落子点的连续五子
             var idx = 0;
-            for (i = 0; i < line.length; i++) if (line[i][0] === x && line[i][1] === y) idx = i;
+            for (var i = 0; i < line.length; i++) if (line[i][0] === x && line[i][1] === y) idx = i;
             var start = Math.max(0, Math.min(idx, line.length - 5));
             return line.slice(start, start + 5);
           }
         }
         return null;
+      }
+      function inBoard(x, y) { return x >= 0 && y >= 0 && x < SIZE && y < SIZE; }
+      // (x,y) 处已有 color 时，该方向上包含它的连续同色子坐标（按方向顺序）
+      function runLine(board, x, y, dx, dy, color) {
+        var line = [[x, y]], i, nx, ny;
+        for (i = 1; ; i++) {
+          nx = x + dx * i; ny = y + dy * i;
+          if (!inBoard(nx, ny) || board[ny][nx] !== color) break;
+          line.push([nx, ny]);
+        }
+        for (i = 1; ; i++) {
+          nx = x - dx * i; ny = y - dy * i;
+          if (!inBoard(nx, ny) || board[ny][nx] !== color) break;
+          line.unshift([nx, ny]);
+        }
+        return line;
+      }
+      /* ---------- 黑棋禁手判定（连珠/RIF 通行规则，友好拦截版） ----------
+         只禁黑棋。黑一子落下同时形成三三（两个以上活三）、四四（两个以上四，
+         活四/冲四/跳四都算，含同线双四；一个活四只算一个四）或长连（六子以上）
+         即为禁手点；四三合法。成五优先：一子恰好五连时即使另一方向同时形成
+         三三/四四/长连也不禁、判黑胜；单方向直接连六子是长连禁手、不是成五。
+         活三 = 下一步能成活四的三（含连三与跳三，眠三不算）；假活三不算：
+         补成活四的那一点本身是禁手点时该三不成立——判定递归进行，
+         每深入一层棋盘多一颗黑子，另以 path 记录已在判定链上的点作环路保护。
+         「四」以补子后恰好五连为准（补子成六子的假四不算四）；
+         「活四」两端补子都须恰好五连（端外有黑子、补子成长连的不是活四）。
+         四与三都按棋子集合去重：同一活四的两个成五点只算一个四，
+         同一连三的两个活四补点只算一个三。 */
+      function forbiddenType(board, x, y, path) {
+        if (!inBoard(x, y) || board[y][x] !== 0) return null;
+        path = path || {};
+        var key = x + "," + y;
+        if (path[key]) return "禁手"; // 环路保护（正常递归每层多一子，不会真正成环）
+        path[key] = 1;
+        board[y][x] = 1;
+        var result = forbiddenTypePlaced(board, x, y, path);
+        board[y][x] = 0;
+        delete path[key];
+        return result;
+      }
+      // board[y][x] 已是黑子时，判断这一子是否形成禁手
+      function forbiddenTypePlaced(board, x, y, path) {
+        var d, dx, dy, line, overline = false;
+        for (d = 0; d < DIRS.length; d++) {
+          line = runLine(board, x, y, DIRS[d][0], DIRS[d][1], 1);
+          if (line.length === 5) return null; // 成五优先，压过另一方向的任何禁手
+          if (line.length >= 6) overline = true;
+        }
+        if (overline) return "长连";
+        // 数四：含落子点的五格窗口内四黑一空，且补空恰好五连；按四子集合去重
+        var fourSets = {}, fourCount = 0;
+        for (d = 0; d < DIRS.length; d++) {
+          dx = DIRS[d][0]; dy = DIRS[d][1];
+          for (var s = -4; s <= 0; s++) {
+            var blacks = [], empty = null, ok = true;
+            for (var i = 0; i < 5; i++) {
+              var cx = x + dx * (s + i), cy = y + dy * (s + i);
+              if (!inBoard(cx, cy) || board[cy][cx] === 2) { ok = false; break; }
+              if (board[cy][cx] === 1) blacks.push(cx + "," + cy);
+              else empty = [cx, cy];
+            }
+            if (!ok || blacks.length !== 4 || !empty) continue;
+            board[empty[1]][empty[0]] = 1;
+            var fillRun = runLine(board, empty[0], empty[1], dx, dy, 1).length;
+            board[empty[1]][empty[0]] = 0;
+            if (fillRun !== 5) continue; // 补子成长连的假四不算
+            var fKey = blacks.join(";");
+            if (!fourSets[fKey]) { fourSets[fKey] = 1; fourCount++; }
+          }
+        }
+        if (fourCount >= 2) return "四四";
+        // 数活三：枚举补成活四的点 q（含落子点的四连段、两端皆空且补端恰好五连），
+        // q 本身不是禁手点时，该三（活四段去掉 q 的三子集合）才成立；按集合去重
+        var threeSets = {}, threeCount = 0;
+        for (d = 0; d < DIRS.length; d++) {
+          dx = DIRS[d][0]; dy = DIRS[d][1];
+          for (var qo = -3; qo <= 3; qo++) {
+            if (qo === 0) continue;
+            var qx = x + dx * qo, qy = y + dy * qo;
+            if (!inBoard(qx, qy) || board[qy][qx] !== 0) continue;
+            board[qy][qx] = 1;
+            var threeKey = null;
+            for (var seg = -3; seg <= 0 && !threeKey; seg++) {
+              if (qo < seg || qo > seg + 3) continue; // 活四段须同时含落子点与 q
+              var segBlacks = [], segOk = true;
+              for (var j = 0; j < 4; j++) {
+                var sx = x + dx * (seg + j), sy = y + dy * (seg + j);
+                if (!inBoard(sx, sy) || board[sy][sx] !== 1) { segOk = false; break; }
+                if (seg + j !== qo) segBlacks.push(sx + "," + sy);
+              }
+              if (!segOk) continue;
+              var e1x = x + dx * (seg - 1), e1y = y + dy * (seg - 1);
+              var e2x = x + dx * (seg + 4), e2y = y + dy * (seg + 4);
+              if (!inBoard(e1x, e1y) || board[e1y][e1x] !== 0) continue;
+              if (!inBoard(e2x, e2y) || board[e2y][e2x] !== 0) continue;
+              // 补任一端都须恰好五连：端外一格不能是黑子（否则补端成长连，不是活四）
+              var b1x = x + dx * (seg - 2), b1y = y + dy * (seg - 2);
+              var b2x = x + dx * (seg + 5), b2y = y + dy * (seg + 5);
+              if (inBoard(b1x, b1y) && board[b1y][b1x] === 1) continue;
+              if (inBoard(b2x, b2y) && board[b2y][b2x] === 1) continue;
+              threeKey = segBlacks.join(";");
+            }
+            board[qy][qx] = 0;
+            if (!threeKey || threeSets[threeKey]) continue;
+            if (forbiddenType(board, qx, qy, path)) continue; // 假活三：补点本身是禁手
+            threeSets[threeKey] = 1;
+            threeCount++;
+          }
+        }
+        if (threeCount >= 2) return "三三";
+        return null;
+      }
+      // 规则开关与颜色的统一入口：禁手关或白棋永不禁；返回禁手类型或 null
+      function forbiddenMoveType(board, x, y, color, forbiddenOn) {
+        if (!forbiddenOn || color !== 1) return null;
+        return forbiddenType(board, x, y);
+      }
+      // 当前局面黑棋全部禁手点 [{x,y,type}]（棋盘标记用）。
+      // 预筛：任一禁手都至少需要 4 颗已有黑子在 9x9 范围内
+      // （三三两方向各 2 颗、四四同线至少 4 颗、长连至少 4 颗在距 4 内），
+      // 远离黑子的空点直接跳过，省去逐点判定。
+      function forbiddenPoints(board) {
+        var pts = [], blacks = [];
+        for (var by = 0; by < SIZE; by++) for (var bx = 0; bx < SIZE; bx++) {
+          if (board[by][bx] === 1) blacks.push([bx, by]);
+        }
+        if (blacks.length < 4) return pts;
+        for (var y = 0; y < SIZE; y++) for (var x = 0; x < SIZE; x++) {
+          if (board[y][x] !== 0) continue;
+          var near = 0;
+          for (var i = 0; i < blacks.length && near < 4; i++) {
+            if (Math.abs(blacks[i][0] - x) <= 4 && Math.abs(blacks[i][1] - y) <= 4) near++;
+          }
+          if (near < 4) continue;
+          var t = forbiddenType(board, x, y);
+          if (t) pts.push({ x: x, y: y, type: t });
+        }
+        return pts;
       }
       // 评估在 (x,y) 落 color 的价值（启发式，供 AI 用）
       function scorePoint(board, x, y, color) {
@@ -631,7 +789,7 @@
         }
         return total;
       }
-      function aiChooseMove(board, aiColor, level) {
+      function aiChooseMove(board, aiColor, level, forbiddenOn) {
         var human = 3 - aiColor;
         var candidates = [];
         var seen = {};
@@ -649,10 +807,28 @@
         }
         if (!any) return [7, 7];
         if (!candidates.length) return null;
+        // 禁手开且电脑执黑：候选步先过滤禁手点；附近无合法步时全盘找合法空点，
+        // 全盘皆禁手（极端逼禁）返回 null，由调用方判电脑认输
+        if (forbiddenOn && aiColor === 1) {
+          candidates = candidates.filter(function (c) { return !forbiddenType(board, c[0], c[1]); });
+          if (!candidates.length) {
+            var legal = [];
+            for (var ly = 0; ly < SIZE; ly++) for (var lx = 0; lx < SIZE; lx++) {
+              if (board[ly][lx] === 0 && !forbiddenType(board, lx, ly)) legal.push([lx, ly]);
+            }
+            if (!legal.length) return null;
+            legal.sort(function (a, b) {
+              return (Math.abs(a[0] - 7) + Math.abs(a[1] - 7)) - (Math.abs(b[0] - 7) + Math.abs(b[1] - 7));
+            });
+            return legal[0];
+          }
+        }
         var defenseW = level === "hard" ? 1.08 : 0.92;
         var scored = candidates.map(function (c) {
           var atk = scorePoint(board, c[0], c[1], aiColor);
           var def = scorePoint(board, c[0], c[1], human);
+          // 禁手开且电脑执白：黑棋禁手点黑方下不了，不算威胁，不浪费一手去堵
+          if (forbiddenOn && human === 1 && forbiddenType(board, c[0], c[1])) def = 0;
           var centerBonus = 14 - (Math.abs(c[0] - 7) + Math.abs(c[1] - 7));
           return { x: c[0], y: c[1], s: atk + def * defenseW + centerBonus + Math.random() * 8 };
         });
@@ -681,6 +857,8 @@
         peerName: "",             // 在线对方用户名，旧版本对方未发时为空
         scores: { me: 0, opponent: 0, draw: 0 }, // 战绩按人记（我/对方），换边不串
         myColor: 1,               // 用户名玩家（我）执的颜色，三种模式通用
+        forbidden: true,          // 本局禁手规则开/关（默认开；在线以房主同步的为准）
+        forbiddenPref: true,      // 开关选择（本机 localStorage 记住上次，首次默认开）
         gameSeq: 0,               // 每开新局 +1，作废上一局的电脑落子定时器
         isHost: false,
         roomCode: "",
@@ -807,6 +985,58 @@
         refreshUI();
       }
 
+      /* ================= 禁手规则开关（默认开，记住上次选择） =================
+         forbiddenPref 是开关选择，state.forbidden 是本局实际规则：
+         同屏/人机开局前改开关本局生效，局中改动下一局（再来一局选边时）生效；
+         在线由房主创建房间时的选择决定并同步给客人，再来一局沿用本局规则，
+         对局中改开关只影响以后自己建的房间/同屏/人机。 */
+      var FORBIDDEN_KEY = "gomoku-forbidden";
+      var forbiddenFlash = null;      // {x,y} 刚被拦截的禁手点，棋盘上闪大红叉
+      var forbiddenFlashTimer = null;
+      var forbiddenCacheKey = null; // null 表示缓存失效（空棋盘的 key 是空字符串，不能混用）
+      var forbiddenCachePoints = [];
+      function forbiddenLabel(on) { return on ? "开" : "关"; }
+      function forbiddenKindLabel(kind) { return kind === "禁手" ? "禁手" : kind + "禁手"; }
+      function initForbiddenPref() {
+        var stored = null;
+        try { stored = localStorage.getItem(FORBIDDEN_KEY); } catch (e) { stored = null; }
+        state.forbiddenPref = stored === "0" ? false : true; // 首次（无记录）默认开
+        state.forbidden = state.forbiddenPref;
+      }
+      function setForbiddenPref(on) {
+        state.forbiddenPref = on;
+        try { localStorage.setItem(FORBIDDEN_KEY, on ? "1" : "0"); } catch (e) { /* 静默降级 */ }
+        var appliesNow = !state.moves.length && !state.winner &&
+          (state.mode !== "online" || (!state.connected && (!state.roomCode || state.isHost)));
+        if (appliesNow) state.forbidden = on;
+        toast(appliesNow
+          ? "禁手规则已" + forbiddenLabel(on) + "，本局生效"
+          : state.mode === "online" && state.roomCode && !state.isHost
+            ? "禁手规则已设为" + forbiddenLabel(on) + "：本局以房主规则为准（" +
+              forbiddenLabel(state.forbidden) + "），以后自己建房/同屏/人机时生效"
+            : state.mode === "online" && state.connected
+            ? "禁手规则已设为" + forbiddenLabel(on) + "：本局与再来一局沿用当前规则（" +
+              forbiddenLabel(state.forbidden) + "），以后自己建房时生效"
+            : "禁手规则已设为" + forbiddenLabel(on) + "，下一局生效（本局仍为" +
+              forbiddenLabel(state.forbidden) + "）");
+        refreshUI();
+      }
+      // 当前局面黑棋禁手点（带缓存，棋盘不变不重算；drawBoard 频繁调用）
+      function currentForbiddenPoints() {
+        var key = state.moves.map(function (m) { return m.x + "," + m.y + "," + m.color; }).join(";");
+        if (key !== forbiddenCacheKey) {
+          forbiddenCacheKey = key;
+          forbiddenCachePoints = forbiddenPoints(state.board);
+        }
+        return forbiddenCachePoints;
+      }
+      function flashForbiddenPoint(x, y) {
+        forbiddenFlash = { x: x, y: y };
+        clearTimeout(forbiddenFlashTimer);
+        forbiddenFlashTimer = setTimeout(function () { forbiddenFlash = null; drawBoard(); }, 900);
+        drawBoard();
+      }
+
       var toastTimer = null;
       function toast(msg) {
         var t = $("toast");
@@ -862,7 +1092,9 @@
           myColor: r.myColor === 1 || r.myColor === 2 ? r.myColor : null,
           // 旧记录没有名字字段：为 null，显示时回退黑方/白方
           blackName: sanitizeName(r.blackName) || null,
-          whiteName: sanitizeName(r.whiteName) || null
+          whiteName: sanitizeName(r.whiteName) || null,
+          // 旧记录没有禁手字段：为 null，列表不显示禁手标签
+          forbidden: r.forbidden === true ? true : r.forbidden === false ? false : null
         };
       }
       function pruneHistory(now) {
@@ -910,7 +1142,8 @@
           winLine: state.winLine ? state.winLine.map(function (p) { return [p[0], p[1]]; }) : null,
           myColor: myColor,
           blackName: playerName(1),
-          whiteName: playerName(2)
+          whiteName: playerName(2),
+          forbidden: state.forbidden
         };
         pruneHistory(rec.endedAt);
         historyRecords.push(rec);
@@ -948,7 +1181,8 @@
         var base = rec.mode === "online" ? "在线双人"
           : rec.mode === "ai" ? "人机对战" + (rec.aiLevel ? "·" + { easy: "简单", normal: "正常", hard: "困难" }[rec.aiLevel] : "")
           : "同屏双人";
-        return base + (rec.myColor ? "（你执" + colorName(rec.myColor) + "）" : "");
+        return base + (rec.myColor ? "（你执" + colorName(rec.myColor) + "）" : "") +
+          (rec.forbidden === true ? " · 禁手" : "");
       }
       function recordName(rec, color) {
         var name = color === 1 ? rec.blackName : rec.whiteName;
@@ -1078,9 +1312,27 @@
           if (!v) continue;
           drawStone(px(x), py(y), r, v, 1);
         }
-        // 悬停预览
+        // 禁手点标记：禁手开、黑方回合、未结束、非复盘时小红叉标出全部禁手点，双方可见
+        var forbiddenPts = (!review.active && state.forbidden && !state.winner && state.turn === 1)
+          ? currentForbiddenPoints() : [];
+        forbiddenPts.forEach(function (p) {
+          drawForbiddenX(px(p.x), py(p.y), cell * 0.2, 0.78, Math.max(1.6, cell * 0.07));
+        });
+        // 刚被拦截的禁手点闪大红叉
+        if (!review.active && forbiddenFlash && state.board[forbiddenFlash.y][forbiddenFlash.x] === 0) {
+          ctx.strokeStyle = "rgba(179,58,43,.95)";
+          ctx.lineWidth = Math.max(2.4, cell * 0.1);
+          ctx.beginPath();
+          ctx.arc(px(forbiddenFlash.x), py(forbiddenFlash.y), cell * 0.42, 0, Math.PI * 2);
+          ctx.stroke();
+          drawForbiddenX(px(forbiddenFlash.x), py(forbiddenFlash.y), cell * 0.3, 1, Math.max(2.6, cell * 0.11));
+        }
+        // 悬停预览（悬停在禁手点上时不预览棋子，红叉已标明不能落）
         if (!review.active && state.hover && canPlay() && state.board[state.hover[1]][state.hover[0]] === 0) {
-          drawStone(px(state.hover[0]), py(state.hover[1]), r, currentHumanColor(), 0.45);
+          var hoverForbidden = forbiddenPts.some(function (p) {
+            return p.x === state.hover[0] && p.y === state.hover[1];
+          });
+          if (!hoverForbidden) drawStone(px(state.hover[0]), py(state.hover[1]), r, currentHumanColor(), 0.45);
         }
         // 最后一手 / 复盘当前手标记（红圈 + 手数序号）
         if (lastShown && !showWinLine) {
@@ -1108,6 +1360,17 @@
             ctx.beginPath(); ctx.arc(px(p[0]), py(p[1]), r * 0.98, 0, Math.PI * 2); ctx.stroke();
           });
         }
+      }
+      function drawForbiddenX(cx, cy, half, alpha, lineWidth) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(179,58,43," + alpha + ")";
+        ctx.lineWidth = lineWidth;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(cx - half, cy - half); ctx.lineTo(cx + half, cy + half);
+        ctx.moveTo(cx + half, cy - half); ctx.lineTo(cx - half, cy + half);
+        ctx.stroke();
+        ctx.restore();
       }
       function drawStone(cx, cy, r, color, alpha) {
         ctx.save();
@@ -1169,10 +1432,12 @@
         if (color !== state.turn) return false;
         if (x < 0 || y < 0 || x >= SIZE || y >= SIZE) return false;
         if (state.board[y][x] !== 0) return false;
+        // 禁手兜底校验：本地拦截在 humanPlace，这里防 AI/对方旧版页面绕过
+        if (forbiddenMoveType(state.board, x, y, color, state.forbidden)) return false;
         state.board[y][x] = color;
         state.moves.push({ x: x, y: y, color: color });
         clickSound();
-        var line = checkWin(state.board, x, y, color);
+        var line = checkWin(state.board, x, y, color, state.forbidden);
         if (line) {
           state.winner = color;
           state.resignedBy = 0;
@@ -1205,6 +1470,7 @@
       function resetGame(newMyColor) {
         hideGameOverFx();
         stopReview();
+        forbiddenFlash = null;
         state.board = emptyBoard();
         state.moves = [];
         state.turn = 1;
@@ -1233,13 +1499,20 @@
           if (seq !== state.gameSeq) return; // 已开新局，旧定时器作废
           state.aiThinking = false;
           if (state.mode !== "ai" || state.winner || state.turn === state.myColor) { refreshUI(); return; }
-          var mv = aiChooseMove(state.board, 3 - state.myColor, $("aiLevel").value);
+          var mv = aiChooseMove(state.board, 3 - state.myColor, $("aiLevel").value, state.forbidden);
           if (mv) applyMove(mv[0], mv[1], 3 - state.myColor);
+          else if (state.forbidden && state.myColor === 2) {
+            // 电脑执黑且全盘皆禁手（逼禁）：无合法落子，认输
+            toast("电脑无合法落子（全盘禁手），认输");
+            resign(1);
+          }
           refreshUI();
         }, 380);
       }
       // 按选定颜色直接开新局（同屏/人机/在线未连接时用；在线已连接走邀请确认）
       function startNewGame(myColor) {
+        // 同屏/人机/在线未连接时开新局：开关选择（局中改动）在此生效
+        state.forbidden = state.forbiddenPref;
         resetGame(myColor);
         if (state.roomCode) showRoom(state.roomCode);
         if (state.mode === "ai" && myColor === 2) scheduleAiMove(); // 我执白，电脑执黑先行
@@ -1248,6 +1521,7 @@
       function undoMoves(n) {
         hideGameOverFx();
         stopReview();
+        forbiddenFlash = null;
         if (state.winner) unsaveFinishedGame(); // 已结束的局悔棋后不再算结束，撤掉历史记录
         for (var i = 0; i < n && state.moves.length; i++) {
           var m = state.moves.pop();
@@ -1280,6 +1554,13 @@
         }
         if (state.board[y][x] !== 0) return;
         var color = currentHumanColor();
+        // 友好拦截：黑棋点禁手点不落子、不发给对方，提示具体类型并闪红叉
+        var forbidden = forbiddenMoveType(state.board, x, y, color, state.forbidden);
+        if (forbidden) {
+          toast(forbiddenKindLabel(forbidden) + "，不能落子");
+          flashForbiddenPoint(x, y);
+          return;
+        }
         if (state.mode === "online") {
           send({ type: "move", x: x, y: y, color: color, seq: state.moves.length });
         }
@@ -1378,7 +1659,7 @@
       function renderHistoryList() {
         var key = (review.sourceId || "current") + "|" + historyRecords.length + "|" +
           (historyRecords.length ? historyRecords[historyRecords.length - 1].id : "") + "|" +
-          state.moves.length + "|" + state.winner + "|" + state.mode + "|" + versusText();
+          state.moves.length + "|" + state.winner + "|" + state.mode + "|" + versusText() + "|" + state.forbidden;
         if (key === review.historyKey) return;
         review.historyKey = key;
         var list = $("historyList");
@@ -1401,7 +1682,8 @@
           }
         }
         curMeta.textContent = state.moves.length
-          ? playerName(1) + " vs " + playerName(2) + " · " + curResult + " · " + state.moves.length + " 手"
+          ? playerName(1) + " vs " + playerName(2) + " · " + curResult + " · " + state.moves.length + " 手" +
+            (state.forbidden ? " · 禁手" : "")
           : "尚未落子";
         curBtn.appendChild(curWhen); curBtn.appendChild(curMeta);
         curBtn.addEventListener("click", function () { selectReviewSource(null); });
@@ -1532,10 +1814,21 @@
         $("scoreMeStone").className = "stone-ico " + (state.myColor === 1 ? "black" : "white");
         $("scoreOppStone").className = "stone-ico " + (state.myColor === 1 ? "white" : "black");
         var versus = $("versusLine");
-        versus.textContent = versusText();
+        versus.textContent = versusText() + " · 禁手规则：" + forbiddenLabel(state.forbidden);
         versus.classList.toggle("hidden", !namesKnown);
+        // 禁手开关显示选择（pref），状态显示本局实际规则，两者不同时一目了然
+        $("forbiddenOnBtn").classList.toggle("active", state.forbiddenPref);
+        $("forbiddenOffBtn").classList.toggle("active", !state.forbiddenPref);
+        $("forbiddenOnBtn").setAttribute("aria-pressed", state.forbiddenPref ? "true" : "false");
+        $("forbiddenOffBtn").setAttribute("aria-pressed", state.forbiddenPref ? "false" : "true");
+        $("forbiddenStatus").textContent = "本局：" + forbiddenLabel(state.forbidden) +
+          (state.forbiddenPref !== state.forbidden ? "（开关已设为" + forbiddenLabel(state.forbiddenPref) + "）" : "");
+        $("ruleMeta").textContent = state.forbidden
+          ? "黑先 · 黑棋恰好五连胜（禁手开）"
+          : "黑先 · 连成五子获胜，长连也算（禁手关）";
         if (state.roomCode) {
-          $("roomYou").textContent = "你（" + state.myName + "）执" + colorName(state.myColor) + (state.myColor === 1 ? "，先行" : "，后行");
+          $("roomYou").textContent = "你（" + state.myName + "）执" + colorName(state.myColor) + (state.myColor === 1 ? "，先行" : "，后行") +
+            " · 禁手规则：" + forbiddenLabel(state.forbidden);
         }
         $("aiPanelText").textContent = state.myColor === 1
           ? state.myName + " 执黑先行，电脑执白。"
@@ -1633,7 +1926,9 @@
           $("requestBanner").classList.remove("hidden");
           if (incomingRequest === "restart" && incomingRestartInfo && validColor(incomingRestartInfo.color)) {
             $("requestText").textContent = opponentName() + " 想再来一局，他执" + colorName(incomingRestartInfo.color) +
-              "（你执" + colorName(3 - incomingRestartInfo.color) + "），同意吗？";
+              "（你执" + colorName(3 - incomingRestartInfo.color) + "），禁手规则沿用本局（" +
+              forbiddenLabel(typeof incomingRestartInfo.forbidden === "boolean" ? incomingRestartInfo.forbidden : state.forbidden) +
+              "），同意吗？";
           } else if (incomingRequest === "restart") {
             // 旧版页面发来的请求没有颜色字段：按旧逻辑交换黑白
             $("requestText").textContent = opponentName() + " 想重新开始一局（交换黑白，你将执" + colorName(3 - state.myColor) + "），同意吗？";
@@ -1700,6 +1995,7 @@
           board: state.board, moves: state.moves, turn: state.turn,
           winner: state.winner, winLine: state.winLine, scores: scoresForWire(),
           guestColor: 3 - state.myColor,
+          forbidden: state.forbidden, // 房主规则同步给客人；旧版客人忽略此字段
           name: state.myName, blackName: playerName(1), whiteName: playerName(2)
         });
       }
@@ -1712,7 +2008,8 @@
       function showRoom(code) {
         state.roomCode = code;
         $("roomCodeText").textContent = code;
-        $("roomYou").textContent = "你（" + state.myName + "）执" + colorName(state.myColor) + (state.myColor === 1 ? "，先行" : "，后行");
+        $("roomYou").textContent = "你（" + state.myName + "）执" + colorName(state.myColor) + (state.myColor === 1 ? "，先行" : "，后行") +
+          " · 禁手规则：" + forbiddenLabel(state.forbidden);
         $("roomBox").classList.remove("hidden");
         $("createArea").classList.add("hidden");
         $("roomActions").classList.remove("hidden");
@@ -1748,7 +2045,7 @@
           }
         }, 5000);
         setStatus("已连接 · 与 " + opponentName() + " 对弈中", "on");
-        chatAdd("已连接，" + versusText() + "。黑棋先行。", "sys");
+        chatAdd("已连接，" + versusText() + "。黑棋先行，禁手规则：" + forbiddenLabel(state.forbidden) + "。", "sys");
         refreshUI();
       }
       function onDisconnected(reason) {
@@ -1803,6 +2100,9 @@
             state.winner = msg.winner || 0;
             state.winLine = msg.winLine || null;
             state.myColor = validColor(msg.guestColor) ? msg.guestColor : 2;
+            // 禁手规则以房主为准；旧版房主无此字段时按默认开处理，双端校验照常
+            state.forbidden = typeof msg.forbidden === "boolean" ? msg.forbidden : true;
+            forbiddenCacheKey = null;
             adoptWireScores(msg.scores, state.myColor);
             state.resignedBy = state.winner && state.winner !== 3 && !state.winLine ? 3 - state.winner : 0;
             // 房主名字：优先 name 字段，其次按房主颜色取 blackName/whiteName；旧版本都没有则回退「对方」
@@ -1823,11 +2123,39 @@
             break;
           case "move": {
             var expectColor = 3 - state.myColor;
-            if (msg.color !== expectColor || msg.seq !== state.moves.length || !applyMove(msg.x, msg.y, msg.color)) {
+            // 双端校验：规则开时对方黑棋落子若为禁手点（多半是旧版页面），
+            // 拒绝应用该步，本方棋盘与轮次保持不变，并通知对方刷新
+            var moveForbidden = (msg.color === expectColor && msg.seq === state.moves.length &&
+              validCoord(msg.x) && validCoord(msg.y) && !state.winner &&
+              state.turn === msg.color && state.board[msg.y][msg.x] === 0)
+              ? forbiddenMoveType(state.board, msg.x, msg.y, msg.color, state.forbidden) : null;
+            if (moveForbidden) {
+              toast("对方落子为" + forbiddenKindLabel(moveForbidden) + "，已拒绝，请对方刷新到新版");
+              chatAdd("对方落子 " + coordName(msg.x, msg.y) + " 为" + forbiddenKindLabel(moveForbidden) +
+                "，已拒绝（本局禁手规则：开），请对方刷新到新版。", "sys");
+              send({ type: "forbidden-reject", x: msg.x, y: msg.y, color: msg.color, kind: moveForbidden, seq: msg.seq });
+              if (state.isHost) sendState(); // 校正旧版客人棋盘，双方保持一致
+              refreshUI();
+            } else if (msg.color !== expectColor || msg.seq !== state.moves.length || !applyMove(msg.x, msg.y, msg.color)) {
               // 状态不一致：房主重发全盘校正
               if (state.isHost) sendState();
               toast("棋局已同步校正");
             }
+            break;
+          }
+          case "forbidden-reject": {
+            // 我刚落的子被对方按禁手拒绝（规则不一致时）：撤掉该步与对方保持一致
+            var rejectKind = ["三三", "四四", "长连"].indexOf(msg.kind) >= 0 ? msg.kind : "禁手";
+            toast("你的落子是" + forbiddenKindLabel(rejectKind) + "，已被对方拒绝，请刷新到新版");
+            chatAdd("你的落子为" + forbiddenKindLabel(rejectKind) + "，已被对方拒绝并撤回，请刷新到新版。", "sys");
+            var lastMove = state.moves[state.moves.length - 1];
+            if (lastMove && validCoord(msg.x) && validCoord(msg.y) &&
+                lastMove.x === msg.x && lastMove.y === msg.y && lastMove.color === msg.color &&
+                (!Number.isInteger(msg.seq) || state.moves.length === msg.seq + 1)) {
+              undoMoves(1); // 含误判胜负/战绩/历史记录的回滚
+            }
+            if (state.isHost) sendState();
+            refreshUI();
             break;
           }
           case "restart-request": {
@@ -1835,7 +2163,9 @@
             var reqInfo = {
               color: validColor(msg.color) ? msg.color : null, // 旧版无颜色字段 -> null，按交换黑白处理
               reqId: typeof msg.reqId === "string" ? msg.reqId : "",
-              sentAt: Number.isFinite(msg.sentAt) ? msg.sentAt : 0
+              sentAt: Number.isFinite(msg.sentAt) ? msg.sentAt : 0,
+              // 再来一局沿用本局禁手规则；旧版无此字段为 null，保持当前规则
+              forbidden: typeof msg.forbidden === "boolean" ? msg.forbidden : null
             };
             if (pendingRequest === "restart" && pendingRestartInfo) {
               // 双方同时发起：以先发起的请求为准（sentAt 小者胜，平局比 reqId，两边算出同一结果）。
@@ -1880,6 +2210,7 @@
               // 我取消邀请前对方已点同意（消息交叉）：对方已按约定颜色开新局，我跟随开局保持一致
               if (msg.reqId && msg.reqId === cancelledRestartReqId) {
                 cancelledRestartReqId = "";
+                if (typeof msg.forbidden === "boolean") state.forbidden = msg.forbidden;
                 resetGame(validColor(msg.color) ? msg.color : 3 - state.myColor);
                 showRoom(state.roomCode);
                 chatAdd("新的一局开始。" + versusText() + "。你执" + colorName(state.myColor) + "。", "sys");
@@ -1891,6 +2222,7 @@
             // msg.color 是双方约定的发起者（我）颜色；旧版同意不带颜色字段，
             // 旧版那边已按交换黑白重开，我也交换，保证两边颜色互补、能开局
             var agreedColor = validColor(msg.color) ? msg.color : 3 - state.myColor;
+            if (typeof msg.forbidden === "boolean") state.forbidden = msg.forbidden;
             pendingRequest = null;
             pendingRestartInfo = null;
             resetGame(agreedColor);
@@ -1944,6 +2276,7 @@
         state.isHost = true;
         state.myColor = 1;
         state.peerName = "";
+        state.forbidden = state.forbiddenPref; // 房主创建房间时的开关选择即本局规则，同步给客人
         resetGame(state.myColor);
         var code = makeCode();
         state.connecting = true;
@@ -1989,6 +2322,7 @@
         state.isHost = false;
         state.myColor = 2;
         state.peerName = "";
+        state.forbidden = true; // 待房主 state 同步规则；旧版房主无字段时即按开处理
         resetGame(state.myColor);
         state.connecting = true;
         showRoom(code);
@@ -1997,7 +2331,8 @@
         peer.on("open", function () {
           var c = peer.connect(PEER_PREFIX + code, { reliable: true });
           bindConn(c);
-          c.on("open", function () { send({ type: "hello", name: state.myName }); });
+          // hello 带客人开关选择仅供参考；房主以 state 回同步本局规则，客人以房主为准
+          c.on("open", function () { send({ type: "hello", name: state.myName, forbiddenPref: state.forbiddenPref }); });
           joinTimer = setTimeout(function () {
             if (!state.connected) {
               onDisconnected("没连上这个房间");
@@ -2033,6 +2368,7 @@
         teardownPeer(true);
         state.peerName = "";
         hideRoom();
+        state.forbidden = state.forbiddenPref;
         resetGame(1);
         setStatus("已离开房间", "");
         toast("已离开房间");
@@ -2067,6 +2403,7 @@
         state.mode = mode;
         state.peerName = "";
         state.myColor = 1;
+        state.forbidden = state.forbiddenPref;
         state.scores = { me: 0, opponent: 0, draw: 0 };
         $("modeOnline").classList.toggle("active", mode === "online");
         $("modeLocal").classList.toggle("active", mode === "local");
@@ -2107,6 +2444,8 @@
       $("usernameInput").addEventListener("keydown", function (e) {
         if (e.key === "Enter") { onUsernameEdited(true); e.target.blur(); }
       });
+      $("forbiddenOnBtn").addEventListener("click", function () { setForbiddenPref(true); });
+      $("forbiddenOffBtn").addEventListener("click", function () { setForbiddenPref(false); });
       $("modeOnline").addEventListener("click", function () { setMode("online"); });
       $("modeLocal").addEventListener("click", function () { setMode("local"); });
       $("modeAi").addEventListener("click", function () { setMode("ai"); });
@@ -2116,7 +2455,8 @@
       $("leaveBtn").addEventListener("click", leaveRoom);
       $("copyCodeBtn").addEventListener("click", function () { copyText(state.roomCode, "房间号已复制"); });
       $("copyInviteBtn").addEventListener("click", function () {
-        copyText("我是 " + state.myName + "，来下五子棋！打开这个五子棋页面，点「在线双人」，输入房间号 " + state.roomCode + " 就能加入对弈。", "邀请文字已复制，发给朋友吧");
+        copyText("我是 " + state.myName + "，来下五子棋！打开这个五子棋页面，点「在线双人」，输入房间号 " + state.roomCode +
+          " 就能加入对弈（禁手规则：" + forbiddenLabel(state.forbidden) + "）。", "邀请文字已复制，发给朋友吧");
       });
       $("chatSend").addEventListener("click", sendChat);
       $("chatInput").addEventListener("keydown", function (e) { if (e.key === "Enter") sendChat(); });
@@ -2152,11 +2492,13 @@
           pendingRestartInfo = {
             color: color,
             reqId: Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e9).toString(36),
-            sentAt: Date.now()
+            sentAt: Date.now(),
+            forbidden: state.forbidden // 再来一局沿用本局规则，不用开关的新选择
           };
           send({
             type: "restart-request", color: color,
             reqId: pendingRestartInfo.reqId, sentAt: pendingRestartInfo.sentAt,
+            forbidden: state.forbidden,
             name: state.myName
           });
           toast("已邀请 " + opponentName() + " 再来一局，你执" + colorName(color) + "，等待对方确认…");
@@ -2269,7 +2611,8 @@
           // 与我这边算出的颜色正好互补。
           var initiatorColor = info && validColor(info.color) ? info.color : state.myColor;
           var myNewColor = 3 - initiatorColor;
-          send({ type: "restart-accept", color: initiatorColor, reqId: info ? info.reqId : "" });
+          if (info && typeof info.forbidden === "boolean") state.forbidden = info.forbidden;
+          send({ type: "restart-accept", color: initiatorColor, forbidden: state.forbidden, reqId: info ? info.reqId : "" });
           pendingRequest = null;
           pendingRestartInfo = null;
           resetGame(myNewColor);
@@ -2295,6 +2638,7 @@
       window.addEventListener("beforeunload", function () { teardownPeer(true); });
 
       /* ================= 启动 ================= */
+      initForbiddenPref(); // 禁手开关：记住上次选择，首次默认开
       initUsername(); // 预填本机保存的用户名，没填过则生成默认名
       loadHistory(); // 读历史棋谱并清除超过 90 天的记录
       setStatus("创建或加入房间开始", "");
