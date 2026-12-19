@@ -914,7 +914,7 @@
       // 方便跟朋友核对双方是不是同一版。随 hello/state/落子/认输/ping 等消息发给对方；
       // 每条对局消息都带发送者名字（接收端判定胜负前先刷新对方名字，不再只依赖
       // 开局时同步的那一次）。对方版本较旧（多半是浏览器缓存了旧页面）时胜方会收到刷新提示。
-      var APP_VERSION = "1.08";
+      var APP_VERSION = "1.09";
       // 对方版本是否比本页旧：旧版消息的 v 是数字（如 2）或缺失，一律视为较旧；
       // 字符串版本号按数值逐段比较（1.10 > 1.09，不能按字符串比），
       // 故 1.08 > 1.07，未来 1.09/1.10 不算旧、不误报。
@@ -2156,6 +2156,9 @@
            指数退避，约 5 分钟后停自动重试、保留「立即重连」手动按钮。
          - 对方断线不判负：显示「对方暂时离开，等待重连…」，棋盘保留、不能落子，
            房主保持房间注册等客人回来（宽限至少 5 分钟，页面开着就一直等）。
+         - 房主接纳新连接先认人（playerId 或 matchId 一致即原玩家顶替旧连接），
+           旧连接残留未超时也不能把原玩家判成第三人回 full；客人万一收到 full
+           也只退避自动重试、保留会话，绝不踢回加入表单要求重输房间号。
          - 重连同步以 round 大者、其次 moves 长者为准（房主权威兜底），
            客人 moves 更长说明房主漏收，房主采用客人快照并回同步全盘。
          - 与 v1.07 对方对局时对方无 playerId/快照，退化为旧行为（房主 state 为准），不崩溃。 */
@@ -2166,6 +2169,7 @@
       var pendingRestore = null;      // 刷新后待确认恢复的会话
       var pendingAutoJoinCode = "";   // 链接带房间号但先弹恢复提示时暂存
       var checkTimer = null;          // 信令重连/被动等待的复查定时器
+      var fullRetryUntil = 0;         // 刚被房主回 full（旧连接残留）时横幅提示自动重试的截止时间
 
       function makeCode() {
         var code = "";
@@ -2438,7 +2442,8 @@
           matchId: validPlayerId(raw.matchId) ? raw.matchId : (validPlayerId(raw.gameId) ? raw.gameId : ""),
           round: Number.isInteger(raw.round) && raw.round >= 1 && raw.round <= 9999 ? raw.round : 1,
           everConnected: raw.everConnected === true,
-          guestColorSynced: raw.guestColorSynced === true
+          guestColorSynced: raw.guestColorSynced === true,
+          playerId: validPlayerId(raw.playerId) ? raw.playerId : ""
         };
       }
       function loadStoredSession() {
@@ -2487,6 +2492,9 @@
         if (!peerAvailable()) { toast("联机组件没加载出来，检查网络后刷新页面"); return; }
         ensureOnlineUi();
         sessionActive = true;
+        // 会话里存的 playerId 优先：页面重载后本机 id 若被重新生成，
+        // 仍以对局时的身份重连，对方才能认出是原玩家而不是第三人
+        if (sess.playerId) state.playerId = sess.playerId;
         state.isHost = sess.isHost;
         state.roomCode = sess.roomCode;
         state.myColor = sess.myColor;
@@ -2571,6 +2579,10 @@
           text = "连接断开，正在重连…正在用原房间号 " + state.roomCode + " 恢复房间（第 " +
             Math.max(1, reconnectAttempt) + " 次尝试），棋局已保留。";
           statusText = "连接断开，正在重连…";
+        } else if (Date.now() < fullRetryUntil) {
+          text = "房间旧连接还没释放，正在自动重连…不用重新输入房间号，棋局已保留（第 " +
+            Math.max(1, reconnectAttempt) + " 次尝试）。";
+          statusText = "连接断开，正在重连…";
         } else {
           text = "连接断开，正在重连…对方暂时离开，等待重连；棋局已保留，不判负（第 " +
             Math.max(1, reconnectAttempt) + " 次尝试" +
@@ -2638,6 +2650,7 @@
         reconnectStartedAt = 0;
         reconnectDeadline = 0;
         reconnectEpisode = false;
+        fullRetryUntil = 0;
         clearTimeout(joinTimer);
         clearTimeout(reconnectTimer); reconnectTimer = null;
         clearTimeout(checkTimer); checkTimer = null;
@@ -2758,8 +2771,11 @@
         bindIce(c);
       }
       // 房主收到新连接：先等 hello 验明身份再决定是否替换现有连接。
-      // 同 playerId（原客人重连）即使旧 conn 还没关干净也替换；不同人且现连接
-      // 还活着则回 full；现连接已断/对方暂时离开则接受新人（知道房间号即可加入，与旧行为一致）。
+      // 人数判定前先认人：同 playerId、或 hello 带的 matchId 与本场一致
+      // （matchId 只有本场两人才知道，playerId 意外变化时靠它认回原玩家），
+      // 即使旧 conn 还没关干净/心跳还没超时也直接顶替旧连接，绝不回 full；
+      // 只有身份与场次都对不上的第三人、且现连接还活着时才回 full；
+      // 现连接已断/对方暂时离开则接受新人（知道房间号即可加入，与旧行为一致）。
       function bindIncomingConn(c) {
         var helloSeen = false;
         c.on("data", function (msg) {
@@ -2776,9 +2792,14 @@
       }
       function acceptIncoming(c, msg) {
         var identity = validPlayerId(msg.playerId) ? msg.playerId : "";
+        // 先认人再数人数：同 playerId 是原客人重连；matchId 一致也是原玩家
+        // （重载后 playerId 变化、或房主侧 peerPlayerId 没记上时靠场次认回）。
+        // 双方都没 playerId（旧版客人）维持旧行为按同一人处理。
+        var samePlayer = identity ? identity === state.peerPlayerId : !state.peerPlayerId;
+        var sameMatch = validPlayerId(msg.matchId) && !!state.matchId && msg.matchId === state.matchId;
         var activeAlive = conn && conn !== c && conn.open && state.connected && !peerAway &&
           Date.now() - lastPeerActivityAt < 18000;
-        if (activeAlive && identity !== state.peerPlayerId) {
+        if (activeAlive && !samePlayer && !sameMatch) {
           c.on("open", function () { try { c.send({ type: "full" }); } catch (e) {} setTimeout(function () { c.close(); }, 300); });
           try { c.send({ type: "full" }); } catch (e) {}
           setTimeout(function () { try { c.close(); } catch (e) {} }, 300);
@@ -2787,6 +2808,7 @@
         var old = conn;
         conn = c; // 先切换再关旧的，旧 close 回调因 conn!==old 被忽略
         if (old && old !== c) { try { old.close(); } catch (e) {} }
+        lastPeerActivityAt = Date.now(); // 新连接即对方已回来，心跳计时从现在算
         processHello(msg);
       }
       // 房主收到客人 hello：比较快照，客人更新（round 大/moves 长）则采用客人局面，
@@ -3110,7 +3132,34 @@
             notePeerMeta(msg);
             if (state.connected) setStatus("已连接 · 与 " + opponentName() + " 对弈中", "on");
             break;
-          case "full":
+          case "full": {
+            // 已在房里对弈过却收到 full：多半是自己切 app 时的旧连接在房主侧
+            // 还没释放/还没超时，被当成第三人。绝不能清会话踢回加入表单
+            // （那就要重新输房间号了）；保留棋局退避重试，旧连接超时后
+            // 房主就会接纳，自动续上。只有从未连上过的新加入才按房间已满结束。
+            var wasInRoom = everConnected || reconnecting || reconnectEpisode;
+            if (wasInRoom && state.roomCode && !state.isHost) {
+              clearTimeout(connAttemptTimer);
+              closeAttemptConn(); // 关掉被拒的这次尝试，close 回调因 conn 已摘掉被忽略
+              state.connected = false;
+              state.connecting = false;
+              peerAway = true;
+              reconnectEpisode = true;
+              fullRetryUntil = Date.now() + 30000;
+              if (!awayAnnounced) {
+                chatAdd("房间旧连接还没释放，正在自动重连…棋局已保留，不用重新输入房间号。", "sys");
+                awayAnnounced = true;
+              }
+              toast("正在自动重连…");
+              if (!reconnectStartedAt) {
+                reconnectStartedAt = Date.now();
+                reconnectDeadline = reconnectStartedAt + RECONNECT_WINDOW_MS;
+              }
+              reconnecting = true;
+              refreshUI();
+              scheduleNextReconnect(); // 退避后自动再拨；超 5 分钟转手动按钮，仍不回加入表单
+              break;
+            }
             everConnected = false;
             sessionActive = false;
             clearStoredSession();
@@ -3119,6 +3168,7 @@
             setStatus("房间已满", "off");
             refreshUI();
             break;
+          }
           case "bye":
             handleConnLost("对方离开了房间", { bye: true });
             break;
@@ -3169,6 +3219,8 @@
         reconnecting = true;
         if (everConnected) peerAway = true;
         updateReconnectUI();
+        // 人已回前台/手动恢复：不等退避定时器（最长 30 秒）慢慢到点，立刻尝试
+        if (manual && reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
         if (!reconnectTimer) {
           reconnectTimer = setTimeout(function () { reconnectTimer = null; attemptReconnect(); }, manual ? 0 : 600);
         }
@@ -3245,6 +3297,10 @@
         if (!peer || peer.destroyed) return;
         closeAttemptConn();
         var c = peer.connect(PEER_PREFIX + state.roomCode, { reliable: true });
+        // 真实 PeerJS 在 peer 已 disconnected 时 connect() 返回 undefined 并同步发
+        // error（模拟里常被忽略）：不能对 undefined 绑事件抛错中断重连流程，
+        // 退避后由 connectGuestAttempt 恢复信令或重建 peer 再拨
+        if (!c) { if (reconnecting || everConnected) scheduleNextReconnect(); return; }
         bindConn(c);
         c.on("open", function () { if (conn === c) send(helloMessage()); });
       }
@@ -3316,6 +3372,13 @@
           if (gen !== peerGen || peer !== p) { try { c.close(); } catch (e) {} return; }
           bindIncomingConn(c);
         });
+        p.on("close", function () {
+          // peer 被销毁（真实 PeerJS _abort 后 destroy）：用原房间号重新注册等客人，
+          // 不能停在已销毁的 peer 上。自己主动销毁时 peerGen 已递增，这里被忽略
+          if (gen !== peerGen || peer !== p) return;
+          hostRegistered = false;
+          if (everConnected || reconnecting) startReconnect(false);
+        });
         p.on("disconnected", function () {
           if (gen !== peerGen || peer !== p) return;
           hostRegistered = false;
@@ -3365,6 +3428,11 @@
         p.on("open", function () {
           if (gen !== peerGen || peer !== p) return;
           if (!state.connected && !(conn && conn.open)) dialGuest();
+        });
+        p.on("close", function () {
+          // peer 被销毁：退避后重建 peer 继续拨房主，轮询不能因 destroyed 停摆
+          if (gen !== peerGen || peer !== p) return;
+          if (everConnected || reconnecting) scheduleNextReconnect();
         });
         p.on("disconnected", function () {
           if (gen !== peerGen || peer !== p) return;
@@ -3425,10 +3493,29 @@
         setupHostPeer(state.roomCode, { initial: true });
         refreshUI();
       }
+      // 首次加入的超时判定：切后台时计时器被冻结，回来后由 onForeground 重新计时，
+      // 不能让冻结期间「攒下」的超时一回来就把人踢回加入表单
+      function armJoinTimer() {
+        clearTimeout(joinTimer);
+        joinTimer = setTimeout(function () {
+          if (!state.connected && !everConnected && !reconnecting) {
+            failInitialJoin("加入失败", "没连上：确认朋友已创建房间、房间号无误");
+          }
+        }, 15000);
+      }
       function joinRoom(rawCode) {
         var code = (rawCode || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
         if (code.length !== 6) { toast("房间号是 6 位，检查一下"); return; }
         if (!peerAvailable()) { toast("联机组件没加载出来，检查网络后刷新页面"); return; }
+        // 手动输入的正是自己未结束对局的房间号：走与自动重连/恢复相同的路径，
+        // 带原 playerId/matchId/棋局重连，房主认得出原玩家直接顶替旧连接；
+        // 不能当新人加入（身份场次全丢，旧连接未释放时会被判房间已满）
+        var sess = loadStoredSession();
+        if (sess && !sess.isHost && sess.roomCode === code && (sess.everConnected || sess.moves.length)) {
+          pendingRestore = sess;
+          applyRestore();
+          return;
+        }
         clearSession();
         pendingAutoJoinCode = "";
         teardownPeer(false);
@@ -3449,11 +3536,7 @@
         showRoom(code);
         setStatus("正在加入房间 " + code + "…", "wait");
         setupGuestPeer(code, { initial: true });
-        joinTimer = setTimeout(function () {
-          if (!state.connected) {
-            failInitialJoin("加入失败", "没连上：确认朋友已创建房间、房间号无误");
-          }
-        }, 15000);
+        armJoinTimer();
         refreshUI();
       }
       function leaveRoom() {
@@ -3512,8 +3595,11 @@
           if (now - lastForegroundAttemptAt < 2500 && reconnecting) return;
           lastForegroundAttemptAt = now;
           startReconnect(true); // 人回来了：重置 5 分钟自动重试窗口立刻重连
-        } else if (state.isHost && peer && peer.disconnected && !peer.destroyed) {
-          ensureHostPeer();
+        } else if (state.isHost && (!peer || peer.destroyed || peer.disconnected)) {
+          ensureHostPeer(); // 等朋友加入时切后台把信令弄断/peer 销毁：原房间号恢复注册
+        } else if (!state.isHost && state.connecting) {
+          armJoinTimer(); // 首次加入中切后台：回来重新给 15 秒，不被冻结攒下的超时踢掉
+          if (!peer || peer.destroyed || peer.disconnected) connectGuestAttempt();
         }
       }
       document.addEventListener("visibilitychange", function () {
