@@ -914,7 +914,7 @@
       // 方便跟朋友核对双方是不是同一版。随 hello/state/落子/认输/ping 等消息发给对方；
       // 每条对局消息都带发送者名字（接收端判定胜负前先刷新对方名字，不再只依赖
       // 开局时同步的那一次）。对方版本较旧（多半是浏览器缓存了旧页面）时胜方会收到刷新提示。
-      var APP_VERSION = "1.09";
+      var APP_VERSION = "1.10";
       // 对方版本是否比本页旧：旧版消息的 v 是数字（如 2）或缺失，一律视为较旧；
       // 字符串版本号按数值逐段比较（1.10 > 1.09，不能按字符串比），
       // 故 1.08 > 1.07，未来 1.09/1.10 不算旧、不误报。
@@ -968,6 +968,13 @@
       var probeTimer = null, probeStartedAt = 0, hiddenAt = 0, lastAwaySentAt = 0;
       var lastPeerActivityAt = 0, hostRegistered = false, peerGen = 0, awayAnnounced = false;
       var lastForegroundAttemptAt = 0, lastScheduleAt = 0;
+      // 前台看门狗（v1.10）：回前台事件在真实手机上顺序/有无都不可靠（focus 可能
+      // 先于 visibilitychange、pageshow 可能不发、退避定时器在后台被节流甚至丢弃），
+      // 故页面可见时每 2 秒自查一次连接健康与重连进度，幂等、防并发地补触发重连，
+      // 不依赖任何单个事件。attempt* 记录当前重连尝试，卡住超时就升级为重建 Peer。
+      var watchdogTimer = null, lastForegroundAt = 0;
+      var attemptInFlight = false, attemptStartedAt = 0, lastAttemptAt = 0, lastDialAt = 0;
+      var reconnectTimerDueAt = 0, probePendingUntil = 0;
       var pendingRequest = null;    // 我发出的请求: restart | undo
       var incomingRequest = null;   // 对方发来的请求
       var pendingRestartInfo = null;   // 我发出的再来一局邀请 {color, reqId, sentAt}，color 是我想执的颜色
@@ -1997,10 +2004,10 @@
         } else if (state.mode === "online") {
           if (!state.roomCode) { main = "在线对弈"; sub = "创建房间时选执黑或执白，或输入朋友的房间号"; }
           else if (!state.connected) {
-            if (everConnected || reconnecting || reconnectManualOnly) {
-              // 断线宽限：棋局保留、不判负，恢复连接后按原局面继续
-              main = reconnectManualOnly ? "自动重连已暂停"
-                : state.isHost ? "对方暂时离开，等待重连…" : "连接断开，正在重连…";
+            if (everConnected || reconnecting || reconnectManualOnly || (sessionActive && state.moves.length)) {
+              // 断线宽限：棋局保留、不判负，恢复连接后按原局面继续；
+              // 页面可见时看门狗持续重试，文案始终是正在重连、不是已断开终态
+              main = state.isHost && hostRegistered ? "对方暂时离开，等待重连…" : "连接断开，正在重连…";
               sub = "棋局已保留，不判负；断线期间不能落子 · 房间 " + state.roomCode +
                 " · 你执" + colorName(state.myColor);
             } else {
@@ -2152,8 +2159,12 @@
          - 每位玩家有持久 playerId，hello/state 带上，对方据此认出原玩家重连
            （旧 conn 还没关干净时也允许同 playerId 的新连接替换）。
          - 回到前台（visibilitychange/pageshow/online/focus）探活，断了自动重连：
-           房主用原房间号重新注册（ID 占用退避重试），客人周期性重连房主；
-           指数退避，约 5 分钟后停自动重试、保留「立即重连」手动按钮。
+           房主用原房间号重新注册（ID 占用退避重试），客人周期性重连房主。
+           v1.10 加前台看门狗：页面可见且有会话时每 2 秒自查——conn 假活
+           （open 但无 pong、ICE disconnected/failed）探活判定、退避定时器被
+           后台节流/丢弃时补触发、尝试卡住或信令 socket 已死时销毁重建 Peer、
+           5 分钟窗口在后台过期也不落「已断开」终态，可见期间持续重试
+           （退避封顶约 4 秒），UI 始终显示「正在重连…」，回前台约 10 秒内续上。
          - 对方断线不判负：显示「对方暂时离开，等待重连…」，棋盘保留、不能落子，
            房主保持房间注册等客人回来（宽限至少 5 分钟，页面开着就一直等）。
          - 房主接纳新连接先认人（playerId 或 matchId 一致即原玩家顶替旧连接），
@@ -2183,6 +2194,73 @@
       function send(msg, target) {
         var c = target || conn;
         if (c && c.open) { try { c.send(msg); } catch (e) { /* 忽略 */ } }
+      }
+      function isPageVisible() { return document.visibilityState === "visible"; }
+      // 信令 WebSocket 是否已死：页面冻结后 socket 可能半开，peer.open/disconnected
+      // 仍是旧值（假活），拿它拨号永远没回音。PeerJS 1.5.4 的 socket 在
+      // peer.socket._socket（原生 WebSocket），只读 readyState 探活，取不到就当未知。
+      function signalingDead(p) {
+        try {
+          var ws = p && p.socket && p.socket._socket;
+          return !!ws && typeof ws.readyState === "number" && ws.readyState >= 2; // CLOSING/CLOSED
+        } catch (e) { return false; }
+      }
+      // 本机是否有一场可续的对局会话：连上过、或棋盘上已有棋子/已定色（说明连上过）、
+      // 或本机存着同房间的未结束会话。满足其一就绝不落「已断开/房间已满」终态，
+      // 一律走自动重连——everConnected 万一被某条路径误清，也靠这里自愈。
+      function reconnectableSession() {
+        if (state.mode !== "online" || !state.roomCode) return false;
+        if (everConnected || reconnecting || reconnectManualOnly) return true;
+        if (sessionActive && (state.moves.length || guestColorSynced)) return true;
+        var sess = loadStoredSession();
+        return !!(sess && sess.roomCode === state.roomCode && (sess.everConnected || sess.moves.length));
+      }
+      function markAttempt() {
+        attemptInFlight = true;
+        attemptStartedAt = Date.now();
+        lastAttemptAt = attemptStartedAt;
+      }
+      function clearAttempt() { attemptInFlight = false; }
+      // 探活：发 ping，2.2 秒内对方有任何消息（pong/落子/聊天）即活；
+      // 无回应判定通道已死走重连。重复调用不重置已在进行的探活截止，
+      // 否则看门狗每 2 秒探一次会把超时永远往后推、假活永远测不出来。
+      function probeConnection() {
+        if (!state.connected || !conn || !conn.open) return;
+        var now = Date.now();
+        if (now < probePendingUntil) return;
+        probeStartedAt = now;
+        probePendingUntil = now + 2200;
+        send({ type: "ping", name: state.myName, playerId: state.playerId, v: APP_VERSION });
+        clearTimeout(probeTimer);
+        probeTimer = setTimeout(function () {
+          probePendingUntil = 0;
+          if (state.connected && lastPeerActivityAt <= probeStartedAt) {
+            handleConnLost("连接断开，正在重连…");
+          }
+        }, 2200);
+      }
+      // 已连接状态的健康检查（看门狗/回前台共用）：conn 没了、ICE failed/closed
+      // 立即判定断线；ICE disconnected 或心跳沉默过久则探活，无 pong 再断线。
+      // force 表示刚回前台：冻结期间的沉默不算数，直接探活确认通道真活。
+      function connectionHealthCheck(force) {
+        if (!state.connected) return;
+        if (!conn || !conn.open) { handleConnLost("连接断开，正在重连…"); return; }
+        var ice = "";
+        try {
+          var pc = conn.peerConnection;
+          ice = pc ? (pc.iceConnectionState || pc.connectionState || "") : "";
+        } catch (e) { ice = ""; }
+        if (ice === "failed" || ice === "closed") {
+          handleConnLost("连接中断，正在重连…");
+          return;
+        }
+        var silentMs = Date.now() - lastPeerActivityAt;
+        if (force || ice === "disconnected" || silentMs > 8000) probeConnection();
+        else if (silentMs > 12000 && !peerAway) {
+          peerAway = true;
+          setStatus("对方暂时离开，等待重连…", "wait");
+          refreshUI();
+        }
       }
       function validPlayerId(v) { return typeof v === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(v); }
       function makeId() {
@@ -2551,7 +2629,7 @@
         var banner = $("reconnectBanner");
         if (!banner) return;
         var show = state.mode === "online" && !!state.roomCode && !state.connected &&
-          (reconnecting || reconnectManualOnly || (everConnected && peerAway));
+          (reconnecting || reconnectManualOnly || everConnected || reconnectableSession());
         banner.classList.toggle("hidden", !show);
         if (!show) {
           if (reconnectUiTimer) { clearInterval(reconnectUiTimer); reconnectUiTimer = null; }
@@ -2563,8 +2641,9 @@
         var elapsed = reconnectStartedAt ? Date.now() - reconnectStartedAt : 0;
         var text, statusText;
         if (reconnectManualOnly) {
-          text = "自动重连已暂停（已尝试约 5 分钟）。棋局仍保留，可点「立即重连」手动重试，或离开房间。";
-          statusText = "自动重连已暂停";
+          // 看门狗在页面可见时会自动续上重试，这里只是过渡文案，绝不显示已断开终态
+          text = "连接断开，正在重连…棋局已保留，不用重新输入房间号；也可点「立即重连」马上重试，或离开房间。";
+          statusText = "连接断开，正在重连…";
         } else if (!everConnected && state.isHost && hostRegistered) {
           text = "房间已恢复，等待朋友加入…房间号 " + state.roomCode + "，你执" + colorName(state.myColor) + "。";
           statusText = "等待朋友加入";
@@ -2590,7 +2669,7 @@
           statusText = "连接断开，正在重连…";
         }
         $("reconnectText").textContent = text;
-        setStatus(statusText, reconnectManualOnly ? "off" : "wait");
+        setStatus(statusText, "wait");
       }
 
       /* ---------- 连接拆除 / 建立 / 断开 ---------- */
@@ -2607,6 +2686,8 @@
         clearTimeout(joinTimer);
         clearInterval(pingTimer);
         clearTimeout(probeTimer);
+        probePendingUntil = 0;
+        clearAttempt();
         clearTimeout(connAttemptTimer);
         clearTimeout(reconnectTimer); reconnectTimer = null;
         clearTimeout(checkTimer); checkTimer = null;
@@ -2656,6 +2737,8 @@
         clearTimeout(checkTimer); checkTimer = null;
         clearTimeout(connAttemptTimer);
         clearTimeout(probeTimer);
+        probePendingUntil = 0;
+        clearAttempt();
         lastPongAt = Date.now();
         lastPeerActivityAt = Date.now();
         clearInterval(pingTimer);
@@ -2663,16 +2746,10 @@
           // 心跳也带名字+版本+playerId：改名同步万一丢失，5 秒内自动补齐
           send({ type: "ping", name: state.myName, playerId: state.playerId, v: APP_VERSION });
           persistSession(); // 连接存续期间刷新会话时间，2 小时过期从最后活跃算
-          if (state.connected && (!conn || !conn.open)) { handleConnLost("连接断开，正在重连…"); return; }
-          if (!state.connected || document.visibilityState !== "visible") return;
-          var silentMs = Date.now() - lastPeerActivityAt;
-          if (silentMs > 18000) {
-            handleConnLost("连接中断，正在重连…"); // 心跳超时判定断线，走宽限/重连
-          } else if (silentMs > 12000 && !peerAway) {
-            peerAway = true; // 对方可能切去别的 app 了：先按暂时离开处理，不能落子
-            setStatus("对方暂时离开，等待重连…", "wait");
-            refreshUI();
-          }
+          if (!state.connected || !isPageVisible()) return;
+          // 沉默判定交给健康检查：>8 秒探活、无 pong 判定断线走宽限/重连；
+          // 冻结期间 lastPeerActivityAt 的时间差不直接判死刑，回前台先探活
+          connectionHealthCheck(false);
         }, 5000);
         setStatus("已连接 · 与 " + opponentName() + " 对弈中", "on");
         if (!already) {
@@ -2695,6 +2772,8 @@
         state.connecting = false;
         clearInterval(pingTimer);
         clearTimeout(probeTimer);
+        probePendingUntil = 0;
+        clearAttempt();
         clearTimeout(connAttemptTimer);
         closeAttemptConn();
         pendingRequest = null;
@@ -2721,9 +2800,12 @@
           refreshUI();
           return;
         }
-        if (state.mode === "online" && state.roomCode && (everConnected || reconnecting || reconnectManualOnly)) {
+        if (reconnectableSession()) {
+          // 有可续会话就绝不落「已断开」终态：everConnected 自愈置真，进入重连态
+          everConnected = true;
+          sessionActive = true;
           peerAway = true;
-          if (everConnected) reconnectEpisode = true;
+          reconnectEpisode = true;
           if (wasConnected || !awayAnnounced) {
             chatAdd(opponentName() + " 暂时离开，等待重连…棋局保留，不判负。", "sys");
             awayAnnounced = true;
@@ -2745,23 +2827,19 @@
         try {
           var pc = c.peerConnection;
           if (!pc || !pc.addEventListener) return;
-          pc.addEventListener("iceconnectionstatechange", function () {
+          function onIceState() {
             if (conn !== c) return;
-            var st = pc.iceConnectionState;
+            var st = pc.iceConnectionState || pc.connectionState || "";
             if (st === "failed" || st === "closed") {
-              if (state.connected || everConnected) handleConnLost("连接中断，正在重连…");
+              // 通道已死但 conn.open 可能仍是 true（假活）：立即走重连，不等心跳
+              if (state.connected || reconnectableSession()) handleConnLost("连接中断，正在重连…");
             } else if (st === "disconnected" && state.connected) {
-              probeStartedAt = Date.now();
-              send({ type: "ping", name: state.myName, playerId: state.playerId, v: APP_VERSION });
-              clearTimeout(probeTimer);
-              probeTimer = setTimeout(function () {
-                if (state.connected && lastPeerActivityAt <= probeStartedAt) {
-                  handleConnLost("连接中断，正在重连…");
-                }
-              }, 3000);
+              probeConnection(); // disconnected 可能自愈：探活无 pong 才判定断线
             }
-          });
-        } catch (e) { /* 无 ICE 事件也靠心跳兜底 */ }
+          }
+          pc.addEventListener("iceconnectionstatechange", onIceState);
+          pc.addEventListener("connectionstatechange", onIceState);
+        } catch (e) { /* 无 ICE 事件也靠看门狗/心跳兜底 */ }
       }
       function bindConn(c) {
         conn = c;
@@ -3137,7 +3215,7 @@
             // 还没释放/还没超时，被当成第三人。绝不能清会话踢回加入表单
             // （那就要重新输房间号了）；保留棋局退避重试，旧连接超时后
             // 房主就会接纳，自动续上。只有从未连上过的新加入才按房间已满结束。
-            var wasInRoom = everConnected || reconnecting || reconnectEpisode;
+            var wasInRoom = everConnected || reconnecting || reconnectEpisode || reconnectableSession();
             if (wasInRoom && state.roomCode && !state.isHost) {
               clearTimeout(connAttemptTimer);
               closeAttemptConn(); // 关掉被拒的这次尝试，close 回调因 conn 已摘掉被忽略
@@ -3175,27 +3253,93 @@
         }
       }
 
-      /* ---------- 自动重连状态机（指数退避，约 5 分钟后停自动、保留手动） ---------- */
+      /* ---------- 自动重连状态机 + 前台看门狗 ----------
+         退避：页面可见时封顶约 4 秒持续重试（人就在屏幕前等，不该等 30 秒）；
+         后台才拉长到 30 秒省电。5 分钟窗口只约束后台：窗口在后台过期、
+         人回前台后看门狗直接重置窗口继续自动重试，绝不停在「已断开」终态，
+         「立即重连」按钮保留作手动加速。 */
       function backoffDelay() {
-        var steps = [1000, 2000, 4000, 8000, 15000, 30000];
+        var steps = isPageVisible() ? [800, 1500, 2500, 4000] : [1000, 2000, 4000, 8000, 15000, 30000];
         return steps[Math.min(Math.max(reconnectAttempt - 1, 0), steps.length - 1)];
       }
       function scheduleNextReconnect() {
         if (state.connected || !state.roomCode || state.mode !== "online") return;
+        clearAttempt(); // 本次尝试已结论（失败），等退避后下一次
         if (reconnectTimer) return; // 已有下一次尝试排队，错误事件连发不重置退避
         var now = Date.now();
         if (reconnectDeadline && now >= reconnectDeadline) {
-          reconnectManualOnly = true;
-          reconnecting = false;
-          setStatus("自动重连已暂停", "off");
-          updateReconnectUI();
-          refreshUI();
-          return;
+          if (isPageVisible()) {
+            reconnectDeadline = now + RECONNECT_WINDOW_MS; // 人在前台：续窗口持续重试
+            reconnectManualOnly = false;
+          } else {
+            reconnectManualOnly = true;
+            reconnecting = false;
+            updateReconnectUI();
+            refreshUI();
+            return;
+          }
         }
         var delay = backoffDelay();
-        if (reconnectDeadline) delay = Math.min(delay, Math.max(50, reconnectDeadline - now));
+        if (reconnectDeadline && !isPageVisible()) delay = Math.min(delay, Math.max(50, reconnectDeadline - now));
+        reconnectTimerDueAt = now + delay;
         reconnectTimer = setTimeout(function () { reconnectTimer = null; attemptReconnect(); }, delay);
         updateReconnectUI();
+      }
+      // 尝试卡住升级：客人拨号/房主注册超过约 7 秒没结论，多半是信令 socket
+      // 冻结成僵尸（peer.open 假活、拨号石沉大海）或 DataChannel 协商卡死。
+      // 销毁整个 Peer 重建再拨，不在死信令上反复重试；房主已注册被动等待不算卡住。
+      function escalateStalledAttempt() {
+        clearTimeout(connAttemptTimer);
+        clearTimeout(checkTimer); checkTimer = null;
+        clearTimeout(reconnectTimer); reconnectTimer = null;
+        clearAttempt();
+        if (!state.isHost) closeAttemptConn();
+        if (peer && !(state.isHost && hostRegistered && !signalingDead(peer))) destroyPeerInstance(peer);
+        attemptReconnect();
+      }
+      // 前台看门狗：页面可见时每 2 秒自查，不依赖回前台事件是否齐全/顺序如何。
+      // 已连接查假活；有可续会话未连接则确保重连在推进——定时器被后台节流/
+      // 丢弃没按时触发就补触发，尝试卡住就升级重建 Peer，窗口过期就重置续跑。
+      // 幂等防并发：已有尝试在飞（<7 秒）或退避定时器未到期时只刷新 UI。
+      function watchdogTick() {
+        if (!isPageVisible() || state.mode !== "online" || !state.roomCode) return;
+        if (state.connected) { connectionHealthCheck(false); return; }
+        if (reconnectableSession()) {
+          everConnected = true;
+          sessionActive = true;
+          var now = Date.now();
+          if (reconnectManualOnly || (reconnectDeadline && now >= reconnectDeadline)) {
+            reconnectManualOnly = false;
+            reconnectStartedAt = now;
+            reconnectDeadline = now + RECONNECT_WINDOW_MS;
+            reconnectAttempt = 0;
+          }
+          reconnecting = true;
+          peerAway = true;
+          reconnectEpisode = true;
+          if (state.isHost && hostRegistered && peer && !peer.destroyed && !peer.disconnected &&
+              !signalingDead(peer)) {
+            updateReconnectUI(); // 房主已注册被动等客人回来，不空转尝试计数
+            return;
+          }
+          if (attemptInFlight && now - attemptStartedAt > 7000) { escalateStalledAttempt(); return; }
+          if (reconnectTimer) {
+            if (reconnectTimerDueAt && now > reconnectTimerDueAt + 1000) {
+              clearTimeout(reconnectTimer); reconnectTimer = null; // 定时器被节流/丢弃：补触发
+              attemptReconnect();
+            } else {
+              updateReconnectUI(); // 退避等待中，UI 显示正在重连
+            }
+            return;
+          }
+          if (!attemptInFlight && now - lastAttemptAt > 1500) attemptReconnect();
+          else updateReconnectUI();
+          return;
+        }
+        // 房主等朋友加入（还没连上过）：信令断了/僵尸就原房间号恢复注册
+        if (state.isHost && (!peer || peer.destroyed || peer.disconnected || signalingDead(peer))) {
+          ensureHostPeer();
+        }
       }
       function schedulePassiveCheck() {
         // 房主已重新注册、被动等客人回来：定期复查信令并刷新已等待时长。
@@ -3210,19 +3354,30 @@
       function startReconnect(manual) {
         if (state.mode !== "online" || !state.roomCode || state.connected) return false;
         var now = Date.now();
-        if (manual || !reconnectStartedAt || now > reconnectDeadline) {
+        // 刚回前台（15 秒内）触发的重连按手动同等对待：重置窗口与退避立刻尝试。
+        // 探活判定断线发生在回前台几秒后，若沿用后台攒下的过期窗口/高退避，
+        // 就会停在手动模式或干等几十秒——正是客人回前台显示已断开的路径之一。
+        var revive = manual || reconnectManualOnly || !reconnectStartedAt ||
+          now > reconnectDeadline || (isPageVisible() && now - lastForegroundAt < 15000);
+        if (revive) {
           reconnectStartedAt = now;
           reconnectDeadline = now + RECONNECT_WINDOW_MS;
           reconnectAttempt = 0;
           reconnectManualOnly = false;
         }
         reconnecting = true;
-        if (everConnected) peerAway = true;
+        if (everConnected || reconnectableSession()) { everConnected = true; peerAway = true; }
         updateReconnectUI();
-        // 人已回前台/手动恢复：不等退避定时器（最长 30 秒）慢慢到点，立刻尝试
-        if (manual && reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        if (attemptInFlight && now - attemptStartedAt < 2500) return true; // 已有尝试在飞，防并发
+        // 人已回前台/手动恢复：不等退避定时器慢慢到点，立刻尝试；
+        // 可见时排队超过 1.5 秒的定时器也提前拉起
+        if (reconnectTimer && (manual || (isPageVisible() && reconnectTimerDueAt > now + 1500))) {
+          clearTimeout(reconnectTimer); reconnectTimer = null;
+        }
         if (!reconnectTimer) {
-          reconnectTimer = setTimeout(function () { reconnectTimer = null; attemptReconnect(); }, manual ? 0 : 600);
+          var delay = manual ? 0 : 600;
+          reconnectTimerDueAt = now + delay;
+          reconnectTimer = setTimeout(function () { reconnectTimer = null; attemptReconnect(); }, delay);
         }
         return true;
       }
@@ -3231,7 +3386,9 @@
         clearTimeout(reconnectTimer); reconnectTimer = null;
         clearTimeout(checkTimer); checkTimer = null;
         clearTimeout(connAttemptTimer);
+        clearAttempt();
         if (!state.isHost) closeAttemptConn(); // 放弃卡住的尝试，立刻重新拨
+        if (peer && signalingDead(peer)) destroyPeerInstance(peer); // 死信令不复用
         reconnectStartedAt = Date.now();
         reconnectDeadline = reconnectStartedAt + RECONNECT_WINDOW_MS;
         reconnectAttempt = 0;
@@ -3244,11 +3401,16 @@
       function attemptReconnect() {
         if (state.mode !== "online" || !state.roomCode || state.connected) return;
         var now = Date.now();
+        if (attemptInFlight && now - attemptStartedAt < 2500) return; // 防并发重复拨号
         var pastDeadline = reconnectDeadline && now >= reconnectDeadline;
+        if (pastDeadline && isPageVisible()) {
+          reconnectDeadline = now + RECONNECT_WINDOW_MS; // 人在前台：续窗口持续重试
+          reconnectManualOnly = false;
+          pastDeadline = false;
+        }
         if (pastDeadline && !state.isHost) {
           reconnectManualOnly = true;
           reconnecting = false;
-          setStatus("自动重连已暂停", "off");
           updateReconnectUI();
           refreshUI();
           return;
@@ -3257,32 +3419,45 @@
             !(peer && !peer.destroyed && !peer.disconnected)) {
           reconnectManualOnly = true;
           reconnecting = false;
-          setStatus("自动重连已暂停", "off");
           updateReconnectUI();
           refreshUI();
           return;
         }
         reconnecting = true;
         reconnectAttempt++;
+        markAttempt();
         updateReconnectUI();
         if (state.isHost) ensureHostPeer();
         else connectGuestAttempt();
       }
       function ensureHostPeer() {
+        if (peer && !peer.destroyed && signalingDead(peer) && !state.connected) {
+          destroyPeerInstance(peer); // 信令 socket 已死但 peer.open 假活：重建重新注册
+        }
         if (peer && !peer.destroyed) {
           if (peer.disconnected) {
-            try { peer.reconnect(); } catch (e) {}
+            markAttempt();
+            try { peer.reconnect(); } catch (e) {} // 用原房间号恢复注册
             clearTimeout(checkTimer);
             checkTimer = setTimeout(function () {
               if (state.connected || !state.roomCode) return;
-              if (peer && !peer.destroyed && !peer.disconnected && hostRegistered) { schedulePassiveCheck(); return; }
-              if (peer) destroyPeerInstance(peer); // 信令回不来：销毁后用原房间号重新注册
+              if (peer && !peer.destroyed && !peer.disconnected && hostRegistered) {
+                clearAttempt(); schedulePassiveCheck(); return;
+              }
+              if (peer) destroyPeerInstance(peer); // reconnect 没恢复：销毁后新建 Peer 重注册
               scheduleNextReconnect();
-            }, 3500);
+            }, 3000);
             return;
           }
-          if (hostRegistered || peer.open) { hostRegistered = true; schedulePassiveCheck(); updateReconnectUI(); return; }
+          if (hostRegistered || peer.open) {
+            hostRegistered = true;
+            clearAttempt(); // 已注册被动等客人，不算尝试卡住
+            schedulePassiveCheck();
+            updateReconnectUI();
+            return;
+          }
           // peer 还在注册中，等 open 事件；超时未开则重建
+          markAttempt();
           clearTimeout(checkTimer);
           checkTimer = setTimeout(function () {
             if (state.connected || !state.roomCode || hostRegistered) return;
@@ -3291,11 +3466,19 @@
           }, 6000);
           return;
         }
+        markAttempt();
         setupHostPeer(state.roomCode, { reconnect: true });
       }
       function dialGuest() {
         if (!peer || peer.destroyed) return;
+        if (signalingDead(peer)) {
+          // 信令已死还拨号只会石沉大海：销毁重建 Peer 后立刻再拨
+          destroyPeerInstance(peer);
+          setupGuestPeer(state.roomCode, { reconnect: true });
+          return;
+        }
         closeAttemptConn();
+        lastDialAt = Date.now();
         var c = peer.connect(PEER_PREFIX + state.roomCode, { reliable: true });
         // 真实 PeerJS 在 peer 已 disconnected 时 connect() 返回 undefined 并同步发
         // error（模拟里常被忽略）：不能对 undefined 绑事件抛错中断重连流程，
@@ -3305,23 +3488,32 @@
         c.on("open", function () { if (conn === c) send(helloMessage()); });
       }
       function connectGuestAttempt() {
+        markAttempt();
         clearTimeout(connAttemptTimer);
         connAttemptTimer = setTimeout(function () {
           if (state.connected || !state.roomCode || state.mode !== "online") return;
-          closeAttemptConn(); // 本次尝试超时（房主还没回来），退避后重试
+          // 本次拨号 6 秒无结论：房主注册还在但人不应答、或我的信令/DC 卡死。
+          // 销毁 Peer 换新信令再拨（peer-unavailable 那种有明确回音的失败
+          // 不走这里、保留 Peer 只退避），避免在僵尸信令上无限空拨。
+          closeAttemptConn();
+          if (peer) destroyPeerInstance(peer);
           scheduleNextReconnect();
-        }, 8000);
+        }, 6000);
+        if (peer && !peer.destroyed && signalingDead(peer)) destroyPeerInstance(peer);
         if (peer && !peer.destroyed && !peer.disconnected && peer.open) { dialGuest(); return; }
         if (peer && !peer.destroyed && peer.disconnected) {
-          try { peer.reconnect(); } catch (e) {}
+          try { peer.reconnect(); } catch (e) {} // 先试恢复原信令注册
           clearTimeout(checkTimer);
           checkTimer = setTimeout(function () {
             if (state.connected || !state.roomCode) return;
-            if (conn && conn.open) return; // 信令恢复时已由 open 事件拨号
+            // 注意不能因 conn.open 就 return：那可能是冻结前的旧连接假活，
+            // 只有本次尝试新建的连接（attemptStartedAt 之后拨的）才算数，
+            // 且它由 connAttemptTimer 兜底超时升级
+            if (conn && conn.open && lastDialAt >= attemptStartedAt) return;
             if (peer && !peer.destroyed && !peer.disconnected && peer.open) { dialGuest(); return; }
-            if (peer) destroyPeerInstance(peer);
+            if (peer) destroyPeerInstance(peer); // reconnect 失败：新建 Peer 再拨
             setupGuestPeer(state.roomCode, { reconnect: true });
-          }, 3500);
+          }, 3000);
           return;
         }
         setupGuestPeer(state.roomCode, { reconnect: true });
@@ -3338,6 +3530,23 @@
         refreshUI();
       }
       function failInitialJoin(statusText, toastMsg) {
+        // 本机存着同房间未结束对局时绝不按首次加入失败处理（清会话踢回表单、
+        // 要人重输房间号）：恢复那场对局走自动重连
+        var sess = loadStoredSession();
+        if (sess && !sess.isHost && sess.roomCode === state.roomCode &&
+            (sess.everConnected || sess.moves.length)) {
+          clearTimeout(joinTimer);
+          pendingRestore = sess;
+          applyRestore();
+          return;
+        }
+        if (reconnectableSession()) {
+          clearTimeout(joinTimer);
+          everConnected = true;
+          startReconnect(true);
+          refreshUI();
+          return;
+        }
         clearTimeout(joinTimer);
         state.connecting = false;
         everConnected = false;
@@ -3358,6 +3567,7 @@
         p.on("open", function () {
           if (gen !== peerGen || peer !== p) return;
           hostRegistered = true;
+          clearAttempt(); // 注册成功转被动等待客人重连
           state.connecting = false;
           createRetries = 0;
           showRoom(code);
@@ -3567,39 +3777,42 @@
         send({ type: "away", name: state.myName, playerId: state.playerId, v: APP_VERSION });
       }
       function onForeground() {
+        // 事件乱序防线：focus/online 可能在页面真正可见前先到，此时网络/JS
+        // 还没恢复，贸然尝试只会失败并消耗防抖。不可见就先不管——
+        // visibilitychange 到 visible、或看门狗在可见后 2 秒内都会补上。
+        if (!isPageVisible()) return;
+        var now = Date.now();
+        var hiddenFor = hiddenAt ? now - hiddenAt : 0;
+        hiddenAt = 0;
+        lastForegroundAt = now; // startReconnect 据此把回前台后的重连按手动同等对待
         if (state.mode !== "online" || !state.roomCode) return;
-        if (state.connected && (!conn || !conn.open)) {
-          handleConnLost("连接断开，正在重连…");
-          return;
-        }
-        if (state.connected && conn && conn.open) {
+        if (state.connected) {
           if (peer && peer.disconnected && !peer.destroyed) {
-            try { peer.reconnect(); } catch (e) {}
+            try { peer.reconnect(); } catch (e) {} // 数据连接还在，只恢复信令
           }
-          send({ type: "back", name: state.myName, playerId: state.playerId, v: APP_VERSION });
-          send({ type: "ping", name: state.myName, playerId: state.playerId, v: APP_VERSION });
-          if (Date.now() - lastPeerActivityAt > 6000) {
-            // 连接看着还开着但很久没动静：探活，2.6 秒无回应就判定断线走重连
-            probeStartedAt = Date.now();
-            clearTimeout(probeTimer);
-            probeTimer = setTimeout(function () {
-              if (state.connected && lastPeerActivityAt <= probeStartedAt) {
-                handleConnLost("连接断开，正在重连…");
-              }
-            }, 2600);
+          if (conn && conn.open && (hiddenFor > 3000 || peerAway || now - lastPeerActivityAt > 4000)) {
+            // 只在真切出去过/对方以为我离开时发 back，普通 focus 连发不刷聊天
+            send({ type: "back", name: state.myName, playerId: state.playerId, v: APP_VERSION });
           }
+          // 切出去超过 3 秒或心跳沉默超过 4 秒：conn.open 不能证明通道活着
+          // （冻结后常见假活），强制探活，2.2 秒无 pong 判定断线自动重连。
+          // 冻结期间 lastPeerActivityAt 的大时间差只触发探活、不直接判死。
+          connectionHealthCheck(hiddenFor > 3000 || now - lastPeerActivityAt > 4000);
           return;
         }
-        if (everConnected || reconnecting || reconnectManualOnly) {
-          var now = Date.now();
-          if (now - lastForegroundAttemptAt < 2500 && reconnecting) return;
+        if (reconnectableSession()) {
+          // 人回来了：重置窗口与退避立刻重连，UI 显示正在重连；
+          // 事件连发靠 startReconnect/attemptReconnect 的防并发，不再用
+          // 时间防抖把真正的回前台事件挡掉（旧版 2.5 秒防抖的坑）
           lastForegroundAttemptAt = now;
-          startReconnect(true); // 人回来了：重置 5 分钟自动重试窗口立刻重连
-        } else if (state.isHost && (!peer || peer.destroyed || peer.disconnected)) {
+          startReconnect(true);
+          updateReconnectUI();
+          refreshUI();
+        } else if (state.isHost && (!peer || peer.destroyed || peer.disconnected || signalingDead(peer))) {
           ensureHostPeer(); // 等朋友加入时切后台把信令弄断/peer 销毁：原房间号恢复注册
         } else if (!state.isHost && state.connecting) {
           armJoinTimer(); // 首次加入中切后台：回来重新给 15 秒，不被冻结攒下的超时踢掉
-          if (!peer || peer.destroyed || peer.disconnected) connectGuestAttempt();
+          if (!peer || peer.destroyed || peer.disconnected || signalingDead(peer)) connectGuestAttempt();
         }
       }
       document.addEventListener("visibilitychange", function () {
@@ -3608,15 +3821,12 @@
           persistSession();
           sendAway(); // 告诉对方暂时离开（不判负、等待重连）
         } else {
-          hiddenAt = 0;
-          onForeground();
+          onForeground(); // hiddenAt 在 onForeground 里结算后清零
         }
       });
       window.addEventListener("pageshow", function () { onForeground(); });
       window.addEventListener("online", function () { onForeground(); });
-      window.addEventListener("focus", function () {
-        if (!state.connected || Date.now() - lastPeerActivityAt > 10000) onForeground();
-      });
+      window.addEventListener("focus", function () { onForeground(); });
       window.addEventListener("pagehide", function () { persistSession(); sendAway(); });
       // 刷新/关页不发 bye：对方按暂时离开宽限等待，本机靠会话恢复提示续上
       window.addEventListener("beforeunload", function () { persistSession(); sendAway(); });
@@ -3958,6 +4168,9 @@
       loadHistory(); // 读历史棋谱并清除超过 90 天的记录
       setStatus("创建或加入房间开始", "");
       refreshUI();
+      // 前台看门狗常驻：页面可见时每 2 秒自查连接/重连进度（后台被节流无妨，
+      // 回前台后第一跳就会补触发）；这是自动重连不依赖单个事件的兜底
+      watchdogTimer = setInterval(watchdogTick, 2000);
       // 刷新/重开页面后若有未过期会话，先提示恢复；链接带房间号时暂存，
       // 用户放弃恢复后再自动加入链接房间
       (function restoreOrAutoJoin() {
