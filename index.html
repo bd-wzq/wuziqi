@@ -879,6 +879,11 @@
 
       /* ================= 状态 ================= */
       var PEER_PREFIX = "muse-gomoku-";
+      // 页面协议版本：随 hello/state/落子/认输/ping 等消息发给对方。
+      // v2 起每条对局消息都带发送者名字（接收端判定胜负前先刷新对方名字，
+      // 不再只依赖开局时同步的那一次），且结束动画效果与名字判定一致；
+      // 对方版本低于此值（多半是浏览器缓存了旧页面）时胜方会收到刷新提示。
+      var PAGE_VERSION = 2;
       var CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
       var state = {
         mode: "online",           // online | local | ai
@@ -890,6 +895,7 @@
         winLine: null,
         myName: "",               // 我的用户名（本机 localStorage，见用户名一节）
         peerName: "",             // 在线对方用户名，旧版本对方未发时为空
+        peerVersion: 0,           // 对方页面协议版本，旧版本不发此字段为 0（见 PAGE_VERSION）
         scores: { me: 0, opponent: 0, draw: 0 }, // 战绩按人记（我/对方），换边不串
         myColor: 1,               // 用户名玩家（我）执的颜色，三种模式通用
         forbidden: true,          // 本局禁手规则开/关（默认开；在线以房主同步的为准）
@@ -1024,8 +1030,8 @@
       function syncNameToPeer(immediate) {
         if (state.mode !== "online" || !state.connected) return;
         clearTimeout(nameSyncTimer);
-        if (immediate) { send({ type: "name", name: state.myName }); return; }
-        nameSyncTimer = setTimeout(function () { send({ type: "name", name: state.myName }); }, 300);
+        if (immediate) { send({ type: "name", name: state.myName, v: PAGE_VERSION }); return; }
+        nameSyncTimer = setTimeout(function () { send({ type: "name", name: state.myName, v: PAGE_VERSION }); }, 300);
       }
       function onUsernameEdited(normalizeDisplay) {
         var input = $("usernameInput");
@@ -1308,6 +1314,15 @@
           fx.classList.add("play");
           if (!reduced) document.body.classList.add("fx-shake");
           gameOverFxTimer = setTimeout(hideGameOverFx, reduced ? 1600 : 2650);
+          // 对方页面版本较旧（多半缓存了旧页面）时可能看不到同样的结束动画：
+          // 只提示胜方请对方刷新，不提具体效果，动画结束后再弹 toast 不遮挡动画
+          if (tunEgg && state.mode === "online" && state.winner === state.myColor &&
+              state.peerVersion < PAGE_VERSION) {
+            chatAdd("对方页面版本较旧，可能看不到完整的结束动画，请对方刷新页面后再来一局。", "sys");
+            setTimeout(function () {
+              toast("对方页面版本较旧，可能看不到完整动画，请对方刷新页面");
+            }, (reduced ? 1600 : 2650) + 100);
+          }
         }, reduced ? 150 : 450);
       }
       $("gameOverFx").addEventListener("click", hideGameOverFx);
@@ -1632,7 +1647,9 @@
           return;
         }
         if (state.mode === "online") {
-          send({ type: "move", x: x, y: y, color: color, seq: state.moves.length });
+          // 落子带名字+版本：对方在判定胜负/播结束动画前先刷新我的名字，
+          // 即使开局或改名时的名字同步过期/丢失，胜负判定也用最新名字
+          send({ type: "move", x: x, y: y, color: color, seq: state.moves.length, name: state.myName, v: PAGE_VERSION });
         }
         applyMove(x, y, color);
         if (state.mode === "ai" && !state.winner) scheduleAiMove();
@@ -2077,7 +2094,7 @@
           // guestColor 与之互补，兼容上一版只认 guestColor 的客人
           hostColor: hostColor, guestColor: 3 - hostColor,
           forbidden: state.forbidden, // 房主规则同步给客人；旧版客人忽略此字段
-          name: state.myName, blackName: playerName(1), whiteName: playerName(2)
+          name: state.myName, blackName: playerName(1), whiteName: playerName(2), v: PAGE_VERSION
         });
       }
       // 记录对方名字（清洗后）；旧版本对方不发名字时保持原样，显示回退「对方」
@@ -2085,6 +2102,14 @@
         var name = sanitizeName(raw);
         if (name) state.peerName = name;
         return name;
+      }
+      // 记录对方名字+页面版本：落子/认输/ping 等消息都带这两项，
+      // 判定胜负与结束动画前先调用，保证用的是对方最新名字；
+      // 旧版本不发 v 时 peerVersion 保持 0，据此提示对方刷新
+      function notePeerMeta(msg) {
+        if (!msg) return;
+        notePeerName(msg.name);
+        if (Number.isFinite(msg.v)) state.peerVersion = msg.v;
       }
       function showRoom(code) {
         state.roomCode = code;
@@ -2119,7 +2144,8 @@
         lastPongAt = Date.now();
         clearInterval(pingTimer);
         pingTimer = setInterval(function () {
-          send({ type: "ping" });
+          // 心跳也带名字+版本：改名同步万一丢失，5 秒内自动补齐对方那边的名字
+          send({ type: "ping", name: state.myName, v: PAGE_VERSION });
           if (state.connected && Date.now() - lastPongAt > 18000) {
             setStatus(opponentName() + " 可能已断开", "off");
           }
@@ -2157,13 +2183,14 @@
         switch (msg.type) {
           case "hello": // 房主收到客人加入 -> 同步全盘
             if (state.isHost) {
-              notePeerName(msg.name);
+              notePeerMeta(msg);
               sendState();
               if (!state.connected) onConnected();
               else refreshUI();
             }
             break;
           case "hello-ack": // 客人收到 state 定色后的回执：颜色对不上就重发全盘校正并提醒刷新
+            if (state.isHost) notePeerMeta(msg);
             if (state.isHost && (msg.myColor !== 3 - state.myColor || msg.hostColor !== state.myColor)) {
               toast(opponentName() + " 的执子颜色不一致，已重新同步，请对方刷新到新版");
               chatAdd("对方执子颜色与本局不一致（你执" + colorName(state.myColor) + "，对方应执" +
@@ -2176,7 +2203,8 @@
             break;
           case "name": { // 对方改名，即时同步显示
             var oldPeerName = state.peerName;
-            if (notePeerName(msg.name) && state.peerName !== oldPeerName) {
+            notePeerMeta(msg);
+            if (state.peerName && state.peerName !== oldPeerName) {
               chatAdd("对方改名为「" + state.peerName + "」。", "sys");
             }
             refreshUI();
@@ -2203,6 +2231,7 @@
             state.resignedBy = state.winner && state.winner !== 3 && !state.winLine ? 3 - state.winner : 0;
             // 房主名字：优先 name 字段，其次按房主颜色取 blackName/whiteName；旧版本都没有则回退「对方」
             if (!notePeerName(msg.name)) notePeerName((3 - state.myColor) === 1 ? msg.blackName : msg.whiteName);
+            if (Number.isFinite(msg.v)) state.peerVersion = msg.v;
             if (state.winner) {
               saveSyncedFinishedGame();
             } else if (lastSavedRecordId) {
@@ -2217,9 +2246,10 @@
             showRoom(state.roomCode);
             onConnected();
             // 回执本局定色，房主据此核对双方颜色互补（旧版客人无此回执，靠落子颜色校验兜底）
-            if (!state.isHost) send({ type: "hello-ack", hostColor: currentHostColor(), myColor: state.myColor, name: state.myName });
+            if (!state.isHost) send({ type: "hello-ack", hostColor: currentHostColor(), myColor: state.myColor, name: state.myName, v: PAGE_VERSION });
             break;
           case "move": {
+            notePeerMeta(msg); // 先刷新对方最新名字+版本，再判定这步与胜负动画
             var expectColor = 3 - state.myColor;
             // 双端校验：规则开时对方黑棋落子若为禁手点（多半是旧版页面），
             // 拒绝应用该步，本方棋盘与轮次保持不变，并通知对方刷新
@@ -2373,6 +2403,7 @@
             break;
           }
           case "resign":
+            notePeerMeta(msg);
             resign(3 - state.myColor);
             chatAdd(opponentName() + " 认输。", "sys");
             break;
@@ -2382,8 +2413,15 @@
               chatAdd(msg.text.slice(0, 200), "them", opponentName());
             }
             break;
-          case "ping": send({ type: "pong" }); break;
-          case "pong": lastPongAt = Date.now(); if (state.connected) setStatus("已连接 · 与 " + opponentName() + " 对弈中", "on"); break;
+          case "ping":
+            notePeerMeta(msg); // 心跳补齐对方名字+版本（改名同步丢失时 5 秒内自愈）
+            send({ type: "pong", name: state.myName, v: PAGE_VERSION });
+            break;
+          case "pong":
+            notePeerMeta(msg);
+            lastPongAt = Date.now();
+            if (state.connected) setStatus("已连接 · 与 " + opponentName() + " 对弈中", "on");
+            break;
           case "full":
             onDisconnected("房间已满");
             teardownPeer(false); hideRoom();
@@ -2404,6 +2442,7 @@
         guestColorSynced = false;
         state.myColor = validColor(hostColor) ? hostColor : 1;
         state.peerName = "";
+        state.peerVersion = 0;
         state.forbidden = state.forbiddenPref; // 房主创建房间时的开关选择即本局规则，同步给客人
         resetGame(state.myColor);
         var code = makeCode();
@@ -2451,6 +2490,7 @@
         guestColorSynced = false;
         state.myColor = 2; // 临时占位，收到房主 state 后按 hostColor 定色（房主选白时客人执黑先行）
         state.peerName = "";
+        state.peerVersion = 0;
         state.forbidden = true; // 待房主 state 同步规则；旧版房主无字段时即按开处理
         resetGame(state.myColor);
         state.connecting = true;
@@ -2461,7 +2501,7 @@
           var c = peer.connect(PEER_PREFIX + code, { reliable: true });
           bindConn(c);
           // hello 带客人开关选择仅供参考；房主以 state 回同步本局规则，客人以房主为准
-          c.on("open", function () { send({ type: "hello", name: state.myName, forbiddenPref: state.forbiddenPref }); });
+          c.on("open", function () { send({ type: "hello", name: state.myName, forbiddenPref: state.forbiddenPref, v: PAGE_VERSION }); });
           joinTimer = setTimeout(function () {
             if (!state.connected) {
               onDisconnected("没连上这个房间");
@@ -2497,6 +2537,7 @@
         teardownPeer(true);
         guestColorSynced = false;
         state.peerName = "";
+        state.peerVersion = 0;
         hideRoom();
         state.forbidden = state.forbiddenPref;
         resetGame(1);
@@ -2533,6 +2574,7 @@
         state.mode = mode;
         guestColorSynced = false;
         state.peerName = "";
+        state.peerVersion = 0;
         state.myColor = 1;
         state.forbidden = state.forbiddenPref;
         state.scores = { me: 0, opponent: 0, draw: 0 };
@@ -2732,7 +2774,7 @@
         resignArmed = false;
         clearTimeout(resignTimer);
         if (state.mode === "online") {
-          send({ type: "resign" });
+          send({ type: "resign", name: state.myName, v: PAGE_VERSION });
           resign(state.myColor);
           chatAdd("你认输了。", "sys");
         } else if (state.mode === "ai") {
