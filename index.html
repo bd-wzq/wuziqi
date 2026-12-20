@@ -198,6 +198,14 @@
       .modal-card .rematch-choice { min-height: 3.5rem; }
       .modal-card .stone-ico.black { box-shadow: inset 0 0 0 1px #5a5a5a; }
       .modal-card .btn:focus-visible { outline: 3px solid var(--jade); outline-offset: 2px; }
+      .modal-card.copy-record-card { width: min(560px, 100%); }
+      .copy-record-text {
+        width: 100%; min-height: min(52vh, 420px); resize: vertical; margin-bottom: 12px;
+        border: 1px solid var(--line); border-radius: 10px; background: var(--input-bg);
+        color: var(--ink); padding: 12px; line-height: 1.55; white-space: pre;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .92rem;
+      }
+      .copy-record-text:focus-visible { outline: 3px solid var(--jade); outline-offset: 2px; }
       @media (max-width: 480px) { .modal-card { padding: 16px; } }
       .divider { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: .85rem; margin: 14px 0; }
       .divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
@@ -261,8 +269,9 @@
       .review-panel { margin-top: 14px; }
       .review-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
       .review-panel .review-head h2 { margin: 0; }
-      .review-progress { color: var(--muted); font-size: .92rem; font-variant-numeric: tabular-nums; }
-      .review-exit { width: auto; margin-left: auto; padding: 7px 14px; min-height: 2.5rem; }
+      .review-progress { color: var(--muted); font-size: .92rem; font-variant-numeric: tabular-nums; min-width: 0; }
+      .review-copy, .review-exit { width: auto; flex: none; padding: 7px 14px; min-height: 2.5rem; }
+      .review-copy { margin-left: auto; }
       .panel p.review-hint { color: #e0a83e; margin: 10px 0 0; }
       .review-controls { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin: 12px 0; }
       .review-controls .btn { padding: 9px 2px; }
@@ -526,6 +535,7 @@
             <div class="review-head">
               <h2>复盘</h2>
               <span class="review-progress" id="reviewProgress"></span>
+              <button class="btn accent review-copy" id="reviewCopyBtn" type="button" disabled>复制棋谱</button>
               <button class="btn review-exit" id="reviewExitBtn" type="button">退出复盘</button>
             </div>
             <p class="review-hint hidden" id="reviewHint" role="status"></p>
@@ -646,6 +656,14 @@
           <button class="btn rematch-choice" id="createWhiteBtn" type="button"><span class="stone-ico white"></span>执白（后行）</button>
         </div>
         <button class="btn" id="createColorCancelBtn" type="button">取消</button>
+      </div>
+    </div>
+    <div class="modal-backdrop hidden" id="copyRecordModal">
+      <div class="modal-card copy-record-card" role="dialog" aria-modal="true" aria-labelledby="copyRecordTitle" aria-describedby="copyRecordDesc">
+        <h2 id="copyRecordTitle">复制棋谱</h2>
+        <p id="copyRecordDesc">自动复制不可用，棋谱已全选。请长按或按 Ctrl/Cmd+C 手动复制。</p>
+        <textarea class="copy-record-text" id="copyRecordText" readonly spellcheck="false" aria-label="棋谱文本"></textarea>
+        <button class="btn" id="copyRecordCloseBtn" type="button">关闭</button>
       </div>
     </div>
     <div class="toast" id="toast" role="status"></div>
@@ -914,7 +932,7 @@
       // 方便跟朋友核对双方是不是同一版。随 hello/state/落子/认输/ping 等消息发给对方；
       // 每条对局消息都带发送者名字（接收端判定胜负前先刷新对方名字，不再只依赖
       // 开局时同步的那一次）。对方版本较旧（多半是浏览器缓存了旧页面）时胜方会收到刷新提示。
-      var APP_VERSION = "1.10";
+      var APP_VERSION = "1.11";
       // 对方版本是否比本页旧：旧版消息的 v 是数字（如 2）或缺失，一律视为较旧；
       // 字符串版本号按数值逐段比较（1.10 > 1.09，不能按字符串比），
       // 故 1.08 > 1.07，未来 1.09/1.10 不算旧、不误报。
@@ -988,6 +1006,7 @@
       // 复盘是纯本地查看层：只读当前局或历史棋谱，不改对局状态、不向对方发消息
       // sourceId 为 null 表示当前局，否则是历史记录 id，record 为该局快照
       var review = { active: false, index: 0, playing: false, timer: null, listKey: "", scrollPending: false, sourceId: null, record: null, historyKey: "" };
+      var copyRecordOpen = false, copyRecordReturnFocus = null; // 复制棋谱降级弹窗状态
       // 历史棋谱：本机 localStorage，rolling 90 天自动清除（见下方历史棋谱一节）
       var historyRecords = [];
       var lastSavedRecordId = null;   // 当前局已存入历史的记录 id（防重复存、悔棋撤销用）
@@ -1736,6 +1755,52 @@
           ? "历史局 · " + formatWhen(review.record.endedAt) + " · " + resultLabel(review.record)
           : "当前局";
       }
+      // 当前局已结束时，历史快照保存了终局当时的难度/名字/禁手/日期，
+      // 复制当前局也用这份快照，避免终局后改难度或用户名让导出信息串掉。
+      function currentSavedRecord() {
+        if (!state.winner || !lastSavedRecordId) return null;
+        for (var i = 0; i < historyRecords.length; i++) {
+          if (historyRecords[i].id === lastSavedRecordId) return historyRecords[i];
+        }
+        return null;
+      }
+      function exportModeText(mode, aiLevel) {
+        if (mode === "online") return "在线双人";
+        if (mode === "local") return "同屏双人";
+        var level = { easy: "简单", normal: "正常", hard: "困难" }[aiLevel];
+        return "人机-" + (level || "未知难度");
+      }
+      function exportResultText(winner, resignedBy) {
+        if (!winner) return "进行中";
+        if (winner === 3) return "和棋";
+        var text = colorName(winner) + "胜";
+        if (resignedBy === 1 || resignedBy === 2) text += "（" + colorName(resignedBy) + "认输）";
+        return text;
+      }
+      // 复制当前复盘选中的整局（不受复盘停在第几手影响）。
+      // 坐标与棋盘标注一致：列 A-O 自左向右，行 15-1 自上向下（coordName 同源）。
+      function reviewExportText() {
+        var moves = reviewMoves();
+        if (!moves.length) return "";
+        var rec = review.sourceId && review.record ? review.record : currentSavedRecord();
+        var mode = rec ? rec.mode : state.mode;
+        var aiLevel = rec ? rec.aiLevel : (state.mode === "ai" ? $("aiLevel").value : null);
+        var forbidden = rec ? rec.forbidden : state.forbidden;
+        var meta = [
+          "模式：" + exportModeText(mode, aiLevel),
+          "黑：" + (rec ? recordName(rec, 1) : playerName(1)),
+          "白：" + (rec ? recordName(rec, 2) : playerName(2)),
+          "禁手：" + (forbidden === true ? "开" : forbidden === false ? "关" : "未知（旧记录未保存）"),
+          "结果：" + exportResultText(rec ? rec.winner : state.winner, rec ? rec.resignedBy : state.resignedBy)
+        ];
+        if (rec && rec.endedAt) meta.push("日期：" + formatWhen(rec.endedAt));
+        meta.push("坐标：列 A-O（左到右），行 15-1（上到下，与棋盘标注一致）");
+        var lines = ["五子棋棋谱 v" + APP_VERSION, meta.join("；")];
+        moves.forEach(function (m, i) {
+          lines.push((i + 1) + ". " + (m.color === 1 ? "黑" : "白") + " " + coordName(m.x, m.y));
+        });
+        return lines.join("\n");
+      }
       function showReviewHint(text) {
         var hint = $("reviewHint");
         hint.textContent = text;
@@ -1747,6 +1812,7 @@
         review.playing = false;
       }
       function stopReview() {
+        closeCopyRecordModal(false);
         stopReviewPlay();
         review.active = false;
         review.sourceId = null;
@@ -1935,6 +2001,7 @@
         $("reviewNextBtn").disabled = review.index >= moves.length;
         $("reviewLastBtn").disabled = review.index >= moves.length;
         $("reviewPlayBtn").textContent = review.playing ? "暂停" : "播放";
+        $("reviewCopyBtn").disabled = !moves.length;
         var items = $("moveList").children;
         for (var i = 0; i < items.length; i++) {
           items[i].classList.toggle("current", i === review.index - 1);
@@ -3848,6 +3915,46 @@
           document.body.removeChild(ta);
         }
       }
+      // 复制棋谱：优先 Clipboard API；不可用或被拒绝时弹出已全选的文本框手动复制
+      function openCopyRecordModal(text) {
+        copyRecordOpen = true;
+        copyRecordReturnFocus = document.activeElement || null;
+        var ta = $("copyRecordText");
+        ta.value = text;
+        $("copyRecordModal").classList.remove("hidden");
+        document.body.classList.add("modal-open");
+        ta.focus();
+        ta.select();
+        try { ta.setSelectionRange(0, ta.value.length); } catch (e) { /* 已 select 兜底 */ }
+        ta.scrollTop = 0;
+      }
+      function closeCopyRecordModal(restoreFocus) {
+        if (!copyRecordOpen) return;
+        copyRecordOpen = false;
+        $("copyRecordModal").classList.add("hidden");
+        document.body.classList.remove("modal-open");
+        if (restoreFocus && copyRecordReturnFocus && copyRecordReturnFocus.focus) copyRecordReturnFocus.focus();
+        copyRecordReturnFocus = null;
+      }
+      function copyReviewRecord() {
+        if (!review.active) return;
+        var text = reviewExportText();
+        if (!text) return;
+        if (!navigator.clipboard || !navigator.clipboard.writeText) {
+          openCopyRecordModal(text);
+          return;
+        }
+        try {
+          var pending = navigator.clipboard.writeText(text);
+          if (pending && pending.then) {
+            pending.then(function () { toast("棋谱已复制"); }, function () { openCopyRecordModal(text); });
+          } else {
+            toast("棋谱已复制");
+          }
+        } catch (e) {
+          openCopyRecordModal(text);
+        }
+      }
 
       /* ================= 模式切换 ================= */
       function setMode(mode) {
@@ -4094,6 +4201,25 @@
       $("reviewNextBtn").addEventListener("click", function () { reviewGoTo(review.index + 1); });
       $("reviewLastBtn").addEventListener("click", function () { reviewGoTo(reviewMoves().length); });
       $("reviewPlayBtn").addEventListener("click", toggleReviewPlay);
+      $("reviewCopyBtn").addEventListener("click", copyReviewRecord);
+      $("copyRecordCloseBtn").addEventListener("click", function () { closeCopyRecordModal(true); });
+      $("copyRecordModal").addEventListener("click", function (e) {
+        if (e.target === e.currentTarget) closeCopyRecordModal(true); // 点遮罩关闭
+      });
+      document.addEventListener("keydown", function (e) {
+        if (!copyRecordOpen) return;
+        if (e.key === "Escape") { e.preventDefault(); closeCopyRecordModal(true); }
+        else if (e.key === "Tab") { // 焦点困在文本框与关闭按钮之间
+          var els = [$("copyRecordText"), $("copyRecordCloseBtn")];
+          var idx = els.indexOf(document.activeElement);
+          e.preventDefault();
+          var next = e.shiftKey
+            ? (idx <= 0 ? els.length - 1 : idx - 1)
+            : (idx < 0 || idx === els.length - 1 ? 0 : idx + 1);
+          els[next].focus();
+          if (next === 0) els[0].select();
+        }
+      });
       $("historyClearBtn").addEventListener("click", function () {
         if (!historyRecords.length) return;
         if (!clearArmed) {
@@ -4115,7 +4241,7 @@
         clearHistory();
       });
       document.addEventListener("keydown", function (e) {
-        if (!review.active || createColorPickerOpen) return; // 选边弹窗打开时 Esc 只关弹窗
+        if (!review.active || createColorPickerOpen || copyRecordOpen) return; // 弹窗打开时 Esc 只关弹窗
         var t = e.target;
         if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
         if (e.key === "ArrowLeft") { e.preventDefault(); reviewGoTo(review.index - 1); }
