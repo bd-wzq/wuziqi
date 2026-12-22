@@ -290,9 +290,10 @@
       .move-item:hover { border-color: var(--line); }
       .move-item.current { background: var(--chip); border-color: var(--accent); font-weight: 700; }
       .history-box { margin-top: 12px; }
-      .history-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+      .history-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
       .history-head .history-title { font-weight: 700; font-size: .94rem; }
-      .history-clear { width: auto; margin-left: auto; padding: 6px 12px; min-height: 2.5rem; font-size: .9rem; }
+      .history-multi, .history-clear { width: auto; padding: 6px 12px; min-height: 2.5rem; font-size: .9rem; }
+      .history-multi { margin-left: auto; }
       .history-clear.armed { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
       .history-list {
         display: grid; gap: 4px; max-height: 196px; overflow-y: auto;
@@ -306,8 +307,21 @@
       .history-item:hover { border-color: var(--line); }
       .history-item.current { background: var(--chip); border-color: var(--accent); font-weight: 700; }
       .history-item .when { font-weight: 600; }
-      .history-item .meta { color: var(--muted); font-size: .88rem; }
+      .history-item .meta { color: var(--muted); font-size: .88rem; min-width: 0; overflow-wrap: anywhere; }
       .history-empty { color: var(--muted); font-size: .9rem; padding: 8px 10px; }
+      /* 多选模式：整行是 label，点任意处勾选；勾选框放大方便手机点按 */
+      label.history-item { align-items: center; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+      label.history-item.selected { background: var(--chip); border-color: var(--jade); }
+      label.history-item:focus-within { outline: 3px solid var(--jade); outline-offset: 1px; }
+      .history-check {
+        width: 22px; height: 22px; flex: none; margin: 0;
+        accent-color: var(--jade); cursor: pointer;
+      }
+      .history-multi-bar {
+        display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;
+      }
+      .history-multi-count { color: var(--muted); font-size: .92rem; font-variant-numeric: tabular-nums; margin-right: auto; }
+      .history-multi-bar .btn { width: auto; padding: 7px 16px; min-height: 2.5rem; }
       .panel p.history-note { font-size: .82rem; margin: 8px 0 0; }
       @media (max-width: 480px) {
         .review-controls { gap: 6px; }
@@ -550,9 +564,15 @@
             <div class="history-box">
               <div class="history-head">
                 <span class="history-title">棋谱来源</span>
+                <button class="btn history-multi" id="historyMultiBtn" type="button" disabled>多选</button>
                 <button class="btn history-clear" id="historyClearBtn" type="button" disabled>清空历史棋谱</button>
               </div>
               <div class="history-list" id="historyList" aria-label="选择要复盘的棋局"></div>
+              <div class="history-multi-bar hidden" id="historyMultiBar">
+                <span class="history-multi-count" id="historyMultiCount" role="status">已选 0 局</span>
+                <button class="btn" id="historyMultiCancelBtn" type="button">取消</button>
+                <button class="btn accent" id="historyMultiCopyBtn" type="button" disabled>批量复制</button>
+              </div>
               <p class="history-note">历史棋谱只保存在本机浏览器，90 天后自动清除，不上传。</p>
             </div>
           </section>
@@ -932,7 +952,7 @@
       // 方便跟朋友核对双方是不是同一版。随 hello/state/落子/认输/ping 等消息发给对方；
       // 每条对局消息都带发送者名字（接收端判定胜负前先刷新对方名字，不再只依赖
       // 开局时同步的那一次）。对方版本较旧（多半是浏览器缓存了旧页面）时胜方会收到刷新提示。
-      var APP_VERSION = "1.12";
+      var APP_VERSION = "1.13";
       // 对方版本是否比本页旧：旧版消息的 v 是数字（如 2）或缺失，一律视为较旧；
       // 字符串版本号按数值逐段比较（1.10 > 1.09，不能按字符串比），
       // 故 1.08 > 1.07，未来 1.09/1.10 不算旧、不误报。
@@ -1012,6 +1032,8 @@
       // 复盘是纯本地查看层：只读当前局或历史棋谱，不改对局状态、不向对方发消息
       // sourceId 为 null 表示当前局，否则是历史记录 id，record 为该局快照
       var review = { active: false, index: 0, playing: false, timer: null, listKey: "", scrollPending: false, sourceId: null, record: null, historyKey: "" };
+      // 历史棋谱多选（批量复制）：selected 是 id -> true 的勾选集合，只在多选模式内有效
+      var historyMulti = { active: false, selected: {} };
       var copyRecordOpen = false, copyRecordReturnFocus = null; // 复制棋谱降级弹窗状态
       // 历史棋谱：本机 localStorage，rolling 90 天自动清除（见下方历史棋谱一节）
       var historyRecords = [];
@@ -1783,29 +1805,53 @@
         if (resignedBy === 1 || resignedBy === 2) text += "（" + colorName(resignedBy) + "认输）";
         return text;
       }
-      // 复制当前复盘选中的整局（不受复盘停在第几手影响）。
+      // 单局棋谱文本（单局复制与批量复制共用同一格式）。
       // 坐标与棋盘标注一致：列 A-O 自左向右，行 15-1 自上向下（coordName 同源）。
+      function recordExportText(rec) {
+        if (!rec || !rec.moves.length) return "";
+        var meta = [
+          "模式：" + exportModeText(rec.mode, rec.aiLevel),
+          "黑：" + recordName(rec, 1),
+          "白：" + recordName(rec, 2),
+          "禁手：" + (rec.forbidden === true ? "开" : rec.forbidden === false ? "关" : "未知（旧记录未保存）"),
+          "结果：" + exportResultText(rec.winner, rec.resignedBy)
+        ];
+        if (rec.endedAt) meta.push("日期：" + formatWhen(rec.endedAt));
+        meta.push("坐标：列 A-O（左到右），行 15-1（上到下，与棋盘标注一致）");
+        var lines = ["五子棋棋谱 v" + APP_VERSION, meta.join("；")];
+        rec.moves.forEach(function (m, i) {
+          lines.push((i + 1) + ". " + (m.color === 1 ? "黑" : "白") + " " + coordName(m.x, m.y));
+        });
+        return lines.join("\n");
+      }
+      // 复制当前复盘选中的整局（不受复盘停在第几手影响）。
       function reviewExportText() {
         var moves = reviewMoves();
         if (!moves.length) return "";
         var rec = review.sourceId && review.record ? review.record : currentSavedRecord();
-        var mode = rec ? rec.mode : state.mode;
-        var aiLevel = rec ? rec.aiLevel : (state.mode === "ai" ? $("aiLevel").value : null);
-        var forbidden = rec ? rec.forbidden : state.forbidden;
+        if (rec) return recordExportText(rec);
+        // 当前局尚未结束/未存入历史：用当前对局状态拼同一格式（无日期）
         var meta = [
-          "模式：" + exportModeText(mode, aiLevel),
-          "黑：" + (rec ? recordName(rec, 1) : playerName(1)),
-          "白：" + (rec ? recordName(rec, 2) : playerName(2)),
-          "禁手：" + (forbidden === true ? "开" : forbidden === false ? "关" : "未知（旧记录未保存）"),
-          "结果：" + exportResultText(rec ? rec.winner : state.winner, rec ? rec.resignedBy : state.resignedBy)
+          "模式：" + exportModeText(state.mode, state.mode === "ai" ? $("aiLevel").value : null),
+          "黑：" + playerName(1),
+          "白：" + playerName(2),
+          "禁手：" + (state.forbidden ? "开" : "关"),
+          "结果：" + exportResultText(state.winner, state.resignedBy),
+          "坐标：列 A-O（左到右），行 15-1（上到下，与棋盘标注一致）"
         ];
-        if (rec && rec.endedAt) meta.push("日期：" + formatWhen(rec.endedAt));
-        meta.push("坐标：列 A-O（左到右），行 15-1（上到下，与棋盘标注一致）");
         var lines = ["五子棋棋谱 v" + APP_VERSION, meta.join("；")];
         moves.forEach(function (m, i) {
           lines.push((i + 1) + ". " + (m.color === 1 ? "黑" : "白") + " " + coordName(m.x, m.y));
         });
         return lines.join("\n");
+      }
+      // 批量复制：所选历史局按结束时间从早到晚拼接（与连下几局的先后一致），
+      // 不受勾选先后影响；局与局之间空一行分隔。
+      function selectedHistoryRecords() {
+        return historyRecords.filter(function (rec) { return !!historyMulti.selected[rec.id]; });
+      }
+      function historyMultiExportText() {
+        return selectedHistoryRecords().map(recordExportText).filter(Boolean).join("\n\n");
       }
       function showReviewHint(text) {
         var hint = $("reviewHint");
@@ -1823,7 +1869,10 @@
         review.active = false;
         review.sourceId = null;
         review.record = null;
+        historyMulti.active = false;
+        historyMulti.selected = {};
         $("reviewPanel").classList.add("hidden");
+        syncHistoryMultiUI();
       }
       function enterReview() {
         if (review.active) return;
@@ -1841,6 +1890,8 @@
         review.index = reviewMoves().length;
         review.listKey = "";
         review.historyKey = "";
+        historyMulti.active = false;
+        historyMulti.selected = {};
         review.scrollPending = true;
         hideReviewHint();
         $("reviewPanel").classList.remove("hidden");
@@ -1868,7 +1919,40 @@
         hideReviewHint();
         refreshUI();
       }
+      /* ---------- 历史棋谱多选（批量复制） ---------- */
+      function syncHistoryMultiUI() {
+        var active = historyMulti.active;
+        $("historyMultiBar").classList.toggle("hidden", !active);
+        $("historyMultiBtn").classList.toggle("hidden", active);
+        $("historyClearBtn").classList.toggle("hidden", active);
+        $("historyMultiBtn").disabled = !historyRecords.length;
+        $("historyClearBtn").disabled = !historyRecords.length;
+        $("historyList").setAttribute("aria-label", active ? "勾选要批量复制的历史棋局" : "选择要复盘的棋局");
+        if (active) {
+          var n = selectedHistoryRecords().length;
+          $("historyMultiCount").textContent = "已选 " + n + " 局";
+          $("historyMultiCopyBtn").disabled = n === 0;
+          $("historyMultiCopyBtn").textContent = n ? "批量复制（" + n + " 局）" : "批量复制";
+        }
+      }
+      function enterHistoryMulti() {
+        if (!review.active || !historyRecords.length) return;
+        historyMulti.active = true;
+        historyMulti.selected = {};
+        review.historyKey = "";
+        refreshUI();
+      }
+      function exitHistoryMulti() {
+        if (!historyMulti.active) return;
+        historyMulti.active = false;
+        historyMulti.selected = {};
+        review.historyKey = "";
+        if (review.active) refreshUI();
+        else syncHistoryMultiUI();
+      }
       function clearHistory() {
+        historyMulti.active = false;
+        historyMulti.selected = {};
         historyRecords = [];
         try { localStorage.removeItem(HISTORY_KEY); } catch (e) { /* 静默降级 */ }
         if (lastSavedRecordId) { lastSavedRecordId = null; lastSavedSignature = ""; }
@@ -1884,35 +1968,39 @@
       function renderHistoryList() {
         var key = (review.sourceId || "current") + "|" + historyRecords.length + "|" +
           (historyRecords.length ? historyRecords[historyRecords.length - 1].id : "") + "|" +
-          state.moves.length + "|" + state.winner + "|" + state.mode + "|" + versusText() + "|" + state.forbidden;
+          state.moves.length + "|" + state.winner + "|" + state.mode + "|" + versusText() + "|" + state.forbidden +
+          "|" + (historyMulti.active ? "multi" : "single");
+        syncHistoryMultiUI();
         if (key === review.historyKey) return;
         review.historyKey = key;
         var list = $("historyList");
         var scrollTop = list.scrollTop;
         list.innerHTML = "";
-        var curBtn = document.createElement("button");
-        curBtn.type = "button";
-        curBtn.className = "history-item" + (!review.sourceId ? " current" : "");
-        curBtn.disabled = !state.moves.length;
-        var curWhen = document.createElement("span");
-        curWhen.className = "when";
-        curWhen.textContent = "当前局";
-        var curMeta = document.createElement("span");
-        curMeta.className = "meta";
-        var curResult = "进行中";
-        if (state.winner) {
-          curResult = state.winner === 3 ? "和棋" : colorName(state.winner) + "胜";
-          for (var ci = 0; ci < historyRecords.length; ci++) {
-            if (historyRecords[ci].id === lastSavedRecordId) curResult = resultLabel(historyRecords[ci]);
+        if (!historyMulti.active) {
+          var curBtn = document.createElement("button");
+          curBtn.type = "button";
+          curBtn.className = "history-item" + (!review.sourceId ? " current" : "");
+          curBtn.disabled = !state.moves.length;
+          var curWhen = document.createElement("span");
+          curWhen.className = "when";
+          curWhen.textContent = "当前局";
+          var curMeta = document.createElement("span");
+          curMeta.className = "meta";
+          var curResult = "进行中";
+          if (state.winner) {
+            curResult = state.winner === 3 ? "和棋" : colorName(state.winner) + "胜";
+            for (var ci = 0; ci < historyRecords.length; ci++) {
+              if (historyRecords[ci].id === lastSavedRecordId) curResult = resultLabel(historyRecords[ci]);
+            }
           }
+          curMeta.textContent = state.moves.length
+            ? playerName(1) + " vs " + playerName(2) + " · " + curResult + " · " + state.moves.length + " 手" +
+              (state.forbidden ? " · 禁手" : "")
+            : "尚未落子";
+          curBtn.appendChild(curWhen); curBtn.appendChild(curMeta);
+          curBtn.addEventListener("click", function () { selectReviewSource(null); });
+          list.appendChild(curBtn);
         }
-        curMeta.textContent = state.moves.length
-          ? playerName(1) + " vs " + playerName(2) + " · " + curResult + " · " + state.moves.length + " 手" +
-            (state.forbidden ? " · 禁手" : "")
-          : "尚未落子";
-        curBtn.appendChild(curWhen); curBtn.appendChild(curMeta);
-        curBtn.addEventListener("click", function () { selectReviewSource(null); });
-        list.appendChild(curBtn);
         if (!historyRecords.length) {
           var empty = document.createElement("div");
           empty.className = "history-empty";
@@ -1921,24 +2009,45 @@
         } else {
           for (var i = historyRecords.length - 1; i >= 0; i--) {
             (function (rec) {
-              var btn = document.createElement("button");
-              btn.type = "button";
-              btn.className = "history-item" + (review.sourceId === rec.id ? " current" : "");
-              btn.setAttribute("aria-label", "复盘 " + formatWhen(rec.endedAt) + " " + (recordVersus(rec) ? recordVersus(rec) + " " : "") + modeLabel(rec) + " " + resultLabel(rec) + "，共 " + rec.moves.length + " 手");
+              var label = formatWhen(rec.endedAt) + " " + (recordVersus(rec) ? recordVersus(rec) + " " : "") +
+                modeLabel(rec) + " " + resultLabel(rec) + "，共 " + rec.moves.length + " 手";
               var when = document.createElement("span");
               when.className = "when";
               when.textContent = formatWhen(rec.endedAt);
               var meta = document.createElement("span");
               meta.className = "meta";
               meta.textContent = (recordVersus(rec) ? recordVersus(rec) + " · " : "") + modeLabel(rec) + " · " + resultLabel(rec) + " · " + rec.moves.length + " 手";
-              btn.appendChild(when); btn.appendChild(meta);
-              btn.addEventListener("click", function () { selectReviewSource(rec.id); });
-              list.appendChild(btn);
+              if (historyMulti.active) {
+                // 多选行：整行 label 点按勾选，不切换复盘来源
+                var row = document.createElement("label");
+                row.className = "history-item" + (historyMulti.selected[rec.id] ? " selected" : "");
+                var check = document.createElement("input");
+                check.type = "checkbox";
+                check.className = "history-check";
+                check.checked = !!historyMulti.selected[rec.id];
+                check.setAttribute("aria-label", "勾选 " + label);
+                check.addEventListener("change", function () {
+                  if (check.checked) historyMulti.selected[rec.id] = true;
+                  else delete historyMulti.selected[rec.id];
+                  row.classList.toggle("selected", check.checked);
+                  syncHistoryMultiUI();
+                });
+                row.appendChild(check); row.appendChild(when); row.appendChild(meta);
+                list.appendChild(row);
+              } else {
+                var btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "history-item" + (review.sourceId === rec.id ? " current" : "");
+                btn.setAttribute("aria-label", "复盘 " + label);
+                btn.appendChild(when); btn.appendChild(meta);
+                btn.addEventListener("click", function () { selectReviewSource(rec.id); });
+                list.appendChild(btn);
+              }
             })(historyRecords[i]);
           }
         }
         list.scrollTop = scrollTop;
-        $("historyClearBtn").disabled = !historyRecords.length;
+        syncHistoryMultiUI();
       }
       function exitReview() {
         if (!review.active) return;
@@ -4154,9 +4263,7 @@
         if (restoreFocus && copyRecordReturnFocus && copyRecordReturnFocus.focus) copyRecordReturnFocus.focus();
         copyRecordReturnFocus = null;
       }
-      function copyReviewRecord() {
-        if (!review.active) return;
-        var text = reviewExportText();
+      function copyRecordText(text, okMsg) {
         if (!text) return;
         if (!navigator.clipboard || !navigator.clipboard.writeText) {
           openCopyRecordModal(text);
@@ -4165,13 +4272,23 @@
         try {
           var pending = navigator.clipboard.writeText(text);
           if (pending && pending.then) {
-            pending.then(function () { toast("棋谱已复制"); }, function () { openCopyRecordModal(text); });
+            pending.then(function () { toast(okMsg); }, function () { openCopyRecordModal(text); });
           } else {
-            toast("棋谱已复制");
+            toast(okMsg);
           }
         } catch (e) {
           openCopyRecordModal(text);
         }
+      }
+      function copyReviewRecord() {
+        if (!review.active) return;
+        copyRecordText(reviewExportText(), "棋谱已复制");
+      }
+      function copyHistoryMulti() {
+        if (!review.active || !historyMulti.active) return;
+        var records = selectedHistoryRecords();
+        if (!records.length) return;
+        copyRecordText(historyMultiExportText(), "已复制 " + records.length + " 局棋谱");
       }
 
       /* ================= 模式切换 ================= */
@@ -4420,6 +4537,9 @@
       $("reviewLastBtn").addEventListener("click", function () { reviewGoTo(reviewMoves().length); });
       $("reviewPlayBtn").addEventListener("click", toggleReviewPlay);
       $("reviewCopyBtn").addEventListener("click", copyReviewRecord);
+      $("historyMultiBtn").addEventListener("click", enterHistoryMulti);
+      $("historyMultiCancelBtn").addEventListener("click", exitHistoryMulti);
+      $("historyMultiCopyBtn").addEventListener("click", copyHistoryMulti);
       $("copyRecordCloseBtn").addEventListener("click", function () { closeCopyRecordModal(true); });
       $("copyRecordModal").addEventListener("click", function (e) {
         if (e.target === e.currentTarget) closeCopyRecordModal(true); // 点遮罩关闭
@@ -4461,11 +4581,20 @@
       document.addEventListener("keydown", function (e) {
         if (!review.active || createColorPickerOpen || copyRecordOpen) return; // 弹窗打开时 Esc 只关弹窗
         var t = e.target;
-        if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+        var isCheckbox = !!(t && t.tagName === "INPUT" && t.type === "checkbox");
+        if (t && !isCheckbox && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+        if (isCheckbox) {
+          // 勾选框上空格/方向键保持原生行为，只让 Esc 退出多选
+          if (e.key === "Escape" && historyMulti.active) { e.preventDefault(); exitHistoryMulti(); }
+          return;
+        }
         if (e.key === "ArrowLeft") { e.preventDefault(); reviewGoTo(review.index - 1); }
         else if (e.key === "ArrowRight") { e.preventDefault(); reviewGoTo(review.index + 1); }
         else if (e.key === " " || e.key === "Spacebar") { e.preventDefault(); toggleReviewPlay(); }
-        else if (e.key === "Escape" && $("gameOverFx").hidden) exitReview();
+        else if (e.key === "Escape" && $("gameOverFx").hidden) {
+          if (historyMulti.active) exitHistoryMulti(); // 多选中 Esc 先退多选，再按才退复盘
+          else exitReview();
+        }
       });
       $("requestAccept").addEventListener("click", function () {
         var req = incomingRequest;
